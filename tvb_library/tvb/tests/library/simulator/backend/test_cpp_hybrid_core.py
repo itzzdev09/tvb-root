@@ -2,7 +2,7 @@
 """Correctness tests for the C++ hybrid simulator core.
 
 Compares the C++ kernel against a pure NumPy reference implementing the same
-semantics as the nb_hybrid backend: coupling computed once per step from the
+semantics as the hybrid backend: coupling computed once per step from the
 source history (slot t-1-delay), post-cfun applied to the weighted sum, the
 same coupling used for both Heun stages, r clamped >= 0 for MPR, and tavg
 accumulated over monitor periods.
@@ -81,7 +81,7 @@ def _numpy_ref_mpr(w, idx, ptr, del_, horizon, n_node, nstep, tavg_period, dt,
             x[0] = np.maximum(r + dt * dr, 0)
             x[1] = V + dt * dV
         buf[:, t % horizon] = x[0]
-        # nb_hybrid semantics: accumulate every step, mean per chunk
+        # hybrid semantics: accumulate every step, mean per chunk
         chunk = t // tavg_period
         if len(tavg) <= chunk:
             tavg.append(np.zeros_like(x[0]))
@@ -177,7 +177,7 @@ def test_two_subnets_inter_projection():
             x[0] = np.maximum(r + DT * 0.5 * (dr + dr1), 0)
             x[1] = V + DT * 0.5 * (dV + dV1)
             buf[:, t % horizon] = x[0]
-        # nb_hybrid semantics: accumulate every step, mean per chunk
+        # hybrid semantics: accumulate every step, mean per chunk
         chunk = t // period
         if len(tavgA) <= chunk:
             tavgA.append(np.zeros_like(xA[0]))
@@ -275,3 +275,163 @@ def test_negative_nstep_raises_before_mutation():
         sim.run(-1, 1, None, None)
     assert sim.t_abs() == 0
     np.testing.assert_array_equal(sim.get_subnet_state(0), x0)
+
+
+def test_set_subnet_state_strided_matches_contiguous():
+    """Fortran-ordered and strided-sliced 4D float32 views match C-contiguous bit-for-bit."""
+    n_node, n_svar, n_modes, width = 4, 2, 1, 4
+    w, idx, ptr, del_, horizon = _make_csr(n_node, seed=11)
+    params = np.broadcast_to(
+        np.array([1.0, 0.0, 1.0, 15.0, -5.0, 1.0], np.float32)[None, :, None],
+        (n_node, MPR_PARM, width),
+    ).copy()
+
+    # Distinct values across every (sv, node, mode, lane) so raw memcpy on a
+    # non-contiguous view would scramble state and history.
+    x0_c = np.arange(1, n_svar * n_node * n_modes * width + 1, dtype=np.float32)
+    x0_c = (x0_c * np.float32(0.025)).reshape(n_svar, n_node, n_modes, width)
+    x0_c[1] = -x0_c[1]
+
+    x0_f = np.asfortranarray(x0_c)
+    assert not x0_f.flags["C_CONTIGUOUS"]
+    assert x0_f.flags["F_CONTIGUOUS"]
+
+    padded = np.full((n_svar * 2, n_node * 2, n_modes, width * 2), -999.0, dtype=np.float32)
+    padded[::2, ::2, :, ::2] = x0_c
+    x0_strided = padded[::2, ::2, :, ::2]
+    assert not x0_strided.flags["C_CONTIGUOUS"]
+    assert not x0_strided.flags["F_CONTIGUOUS"]
+
+    def _run_with_state(x_init):
+        sim = Sim(width)
+        sim.add_subnet(n_node, n_svar, MPR_PARM, 1, 0, horizon, n_modes, dt=DT)
+        sim.add_projection(0, 0, w, idx, ptr, del_, 0, np.array([0], np.int32), 0, 2, 1.0)
+        sim.set_cfun_params(0, np.broadcast_to(
+            np.array([[1.2], [0.0]], np.float32), (2, width)).copy())
+        sim.set_voi(0, [0, 1])
+        sim.set_opts(1, DT, 2)
+        sim.set_subnet_params(0, params)
+        sim.set_subnet_state(0, x_init)
+        st = sim.get_subnet_state(0).copy()
+        buf = sim.get_subnet_buf(0).copy()
+        out = np.asarray(sim.run(20, 0, None, None)[0]).copy()
+        return st, buf, out
+
+    st_c, buf_c, out_c = _run_with_state(x0_c)
+    st_f, buf_f, out_f = _run_with_state(x0_f)
+    st_s, buf_s, out_s = _run_with_state(x0_strided)
+
+    np.testing.assert_array_equal(st_c, x0_c)
+    np.testing.assert_array_equal(st_f, st_c)
+    np.testing.assert_array_equal(st_s, st_c)
+    np.testing.assert_array_equal(buf_f, buf_c)
+    np.testing.assert_array_equal(buf_s, buf_c)
+    np.testing.assert_array_equal(out_f, out_c)
+    np.testing.assert_array_equal(out_s, out_c)
+
+
+def test_sim_bounds_checks():
+    """OOB subnet, projection, cvar, and CSR ptr/idx indices raise instead of crashing."""
+    err = (IndexError, ValueError, RuntimeError)
+    n_node, width = 3, 1
+    sim = Sim(width)
+    sim.add_subnet(n_node, 2, MPR_PARM, 1, 0, 4, 1, dt=DT)
+
+    good_p = np.zeros((n_node, MPR_PARM, width), np.float32)
+    good_x = np.zeros((2, n_node, 1, width), np.float32)
+    good_cfp = np.zeros((2, width), np.float32)
+    good_w = np.array([1.0], np.float32)
+    good_idx = np.array([0], np.uint32)
+    good_ptr = np.array([0, 1, 1, 1], np.uint32)
+    good_del = np.array([1], np.uint32)
+    good_src_cv = np.array([0], np.int32)
+
+    # OOB subnet index si
+    for bad_si in (-1, 1):
+        with pytest.raises(err):
+            sim.set_subnet_params(bad_si, good_p)
+        with pytest.raises(err):
+            sim.set_subnet_state(bad_si, good_x)
+        with pytest.raises(err):
+            sim.get_subnet_state(bad_si)
+        with pytest.raises(err):
+            sim.set_voi(bad_si, [0])
+        with pytest.raises(err):
+            sim.set_voi_specs(bad_si, [0, 0, 0])
+
+    # OOB projection index pi (no projections added yet, then 1 added)
+    for bad_pi in (-1, 0):
+        with pytest.raises(err):
+            sim.set_cfun_params(bad_pi, good_cfp)
+
+    # OOB src_sn / tgt_sn in add_projection
+    for src_sn, tgt_sn in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        with pytest.raises(err):
+            sim.add_projection(src_sn, tgt_sn, good_w, good_idx, good_ptr,
+                               good_del, 0, good_src_cv, 0, 2, 1.0)
+
+    # OOB target / source cvar in add_projection
+    for bad_tgt_cv in (-1, 1):
+        with pytest.raises(err):
+            sim.add_projection(0, 0, good_w, good_idx, good_ptr,
+                               good_del, 0, good_src_cv, bad_tgt_cv, 2, 1.0)
+    for bad_src_cv in (np.array([-1], np.int32), np.array([2], np.int32)):
+        with pytest.raises(err):
+            sim.add_projection(0, 0, good_w, good_idx, good_ptr,
+                               good_del, 0, bad_src_cv, 0, 2, 1.0)
+
+    # Invalid CSR ptr (wrong length, non-monotonic, ptr[-1] != nnz)
+    for bad_ptr in (
+        np.array([0, 1], np.uint32),
+        np.array([0, 2, 1, 1], np.uint32),
+        np.array([0, 1, 1, 2], np.uint32),
+    ):
+        with pytest.raises(err):
+            sim.add_projection(0, 0, good_w, good_idx, bad_ptr,
+                               good_del, 0, good_src_cv, 0, 2, 1.0)
+
+    # OOB CSR source node index idx >= n_src_node
+    with pytest.raises(err):
+        sim.add_projection(0, 0, good_w, np.array([n_node], np.uint32),
+                           good_ptr, good_del, 0, good_src_cv, 0, 2, 1.0)
+
+    # Valid projection succeeds, then pi=1 and pi=-1 still fail
+    sim.add_projection(0, 0, good_w, good_idx, good_ptr,
+                       good_del, 0, good_src_cv, 0, 2, 1.0)
+    sim.set_cfun_params(0, good_cfp)
+    for bad_pi in (-1, 1):
+        with pytest.raises(err):
+            sim.set_cfun_params(bad_pi, good_cfp)
+
+
+def test_active_isa_and_probe():
+    """_cpp_hybrid reports a known active ISA and accurate isa_dot_probe."""
+    from tvb.simulator.backend.cpp_hybrid import _cpp_hybrid
+
+    isa = _cpp_hybrid.active_isa()
+    assert isinstance(isa, str)
+    assert isa in {"avx2", "sse42", "sse2", "neon", "wasm128", "generic"}, isa
+
+    # Exact integer-representable float32 values
+    a_exact = np.arange(1, 33, dtype=np.float32)
+    b_exact = np.full(32, 0.5, dtype=np.float32)
+    got_exact = float(_cpp_hybrid.isa_dot_probe(a_exact, b_exact))
+    assert got_exact == pytest.approx(264.0, rel=0.0, abs=0.0)
+
+    # Non-multiple-of-8 length general float32 vectors
+    a = np.linspace(-1.0, 1.0, 137, dtype=np.float32)
+    b = np.linspace(0.5, -0.75, 137, dtype=np.float32)
+    got = float(_cpp_hybrid.isa_dot_probe(a, b))
+    ref = float(np.dot(a.astype(np.float64), b.astype(np.float64)))
+    assert np.isfinite(got)
+    assert np.isclose(got, ref, rtol=1e-5, atol=1e-5)
+
+
+def test_dfungen_parses_under_python_310():
+    """dfungen.py must remain syntactically valid under Python 3.10."""
+    import ast
+    from pathlib import Path
+    from tvb.simulator.backend.cpp_hybrid import dfungen
+
+    src = Path(dfungen.__file__).read_text(encoding="utf-8")
+    ast.parse(src, filename=dfungen.__file__, feature_version=(3, 10))

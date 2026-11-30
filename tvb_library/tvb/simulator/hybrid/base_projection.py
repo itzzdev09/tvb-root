@@ -62,6 +62,8 @@ a uniform CSR sparsity structure (required for ``np.add.reduceat``), then
 removed once the structure is established.
 """
 
+from __future__ import annotations
+
 import inspect
 
 import numpy as np

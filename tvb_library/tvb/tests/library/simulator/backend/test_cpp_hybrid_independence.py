@@ -1,4 +1,4 @@
-"""Public C++ execution must not load the Numba hybrid compiler backend."""
+"""Public C++ execution must not load legacy Mako/Numba-template or CUDA backends."""
 
 import json
 import subprocess
@@ -9,7 +9,7 @@ import pytest
 
 
 @pytest.mark.skipif(sys.platform == "emscripten", reason="requires a fresh subprocess")
-def test_public_delayed_monitored_run_without_nb_hybrid():
+def test_public_delayed_monitored_run_without_legacy_backends():
     pytest.importorskip("tvb.simulator.backend.cpp_hybrid")
     script = textwrap.dedent(r'''
         import importlib.abc
@@ -17,19 +17,22 @@ def test_public_delayed_monitored_run_without_nb_hybrid():
         import sys
 
         blocked = []
+        forbidden_prefixes = (
+            "mako",
+            "tvb.simulator.backend.nb_sim",
+            "tvb.simulator.backend.nb_mpr",
+            "cuda",
+        )
 
-        class BlockNumbaHybrid(importlib.abc.MetaPathFinder):
+        class BlockLegacyBackends(importlib.abc.MetaPathFinder):
             def find_spec(self, fullname, path=None, target=None):
-                if fullname == "tvb.simulator.backend.nb_hybrid" or fullname.startswith(
-                    "tvb.simulator.backend.nb_hybrid."
-                ):
-                    blocked.append(fullname)
-                    raise ImportError("nb_hybrid deliberately blocked")
+                for prefix in forbidden_prefixes:
+                    if fullname == prefix or fullname.startswith(prefix + "."):
+                        blocked.append(fullname)
+                        raise ImportError(f"{fullname} deliberately blocked")
 
-        assert "tvb.simulator.backend.nb_hybrid" not in sys.modules
-        sys.meta_path.insert(0, BlockNumbaHybrid())
+        sys.meta_path.insert(0, BlockLegacyBackends())
 
-        import numba  # The package itself must remain available.
         import numpy as np
         import scipy.sparse as sp
         from tvb.simulator.backend.cpp_hybrid import CppHybridBackend
@@ -99,8 +102,8 @@ def test_public_delayed_monitored_run_without_nb_hybrid():
         assert "coupling_scale" in notebook.available_sweep_params(ns)["coupling"]
         CppHybridBackend.clear_cache()
         assert not blocked, blocked  # includes best-effort imports that got caught
-        assert "tvb.simulator.backend.nb_hybrid" not in sys.modules
-        assert "numba" in sys.modules
+        for prefix in forbidden_prefixes:
+            assert prefix not in sys.modules
         print(json.dumps({"backend_file": backend.__file__,
                           "shapes": [list(d.shape) for _, d in actual],
                           "blocked_attempts": blocked}))

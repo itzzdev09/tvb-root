@@ -75,29 +75,6 @@ inline double quiet_nan() {
 // Tier 1: Online streaming accumulator (template <int W>)
 // ------------------------------------------------------------------ //
 
-struct OnlineFeatureResult {
-  int n_voi = 0;
-  int n_node = 0;
-  int width = 0;
-  uint64_t n_samples = 0;
-  std::vector<double> mean;
-  std::vector<double> var;
-  std::vector<double> std_dev;
-  std::vector<double> min_v;
-  std::vector<double> max_v;
-  std::vector<double> rms;
-  std::vector<double> abs_energy;
-  std::vector<double> average_power;
-  std::vector<double> auc;
-  std::vector<double> auc_trapz;
-  std::vector<double> zero_crossing;
-  std::vector<double> burstiness;
-  std::vector<double> moments;  // (5, n_voi * n_node * W)
-  std::vector<double> skewness;
-  std::vector<double> kurtosis;
-  std::vector<double> centroid;
-};
-
 template <int W>
 struct OnlineFeatureAccum {
   static constexpr int WIDTH = W;
@@ -177,12 +154,14 @@ struct OnlineFeatureAccum {
 #pragma omp simd
         for (int w = 0; w < W; ++w) {
           const double x = static_cast<double>(xr[w]);
-          p_nf[w] = static_cast<uint8_t>(!std::isfinite(x));
+          const double x2 = x * x;
+          p_nf[w] =
+              static_cast<uint8_t>(!std::isfinite(x) || !std::isfinite(x2));
           p_mean[w] = x;
           p_min[w] = x;
           p_max[w] = x;
           p_sabs[w] = std::fabs(x);
-          p_ssq[w] = x * x;
+          p_ssq[w] = x2;
           p_prev[w] = x;
         }
       }
@@ -248,6 +227,10 @@ struct OnlineFeatureAccum {
             static_cast<double>(std::signbit(px) != std::signbit(x));
         p_trapz[w] += (px + x) * half_dt;
         p_prev[w] = x;
+        if (!std::isfinite(p_M2[w]) || !std::isfinite(p_M3[w]) ||
+            !std::isfinite(p_M4[w]) || !std::isfinite(p_ssq[w])) {
+          p_nf[w] = 1;
+        }
       }
     }
     n += 1;
@@ -397,49 +380,6 @@ struct OnlineFeatureAccum {
                                   name + "'");
     }
   }
-
-  OnlineFeatureResult finalize() const {
-    OnlineFeatureResult r;
-    r.n_voi = n_voi;
-    r.n_node = n_node;
-    r.width = W;
-    r.n_samples = n;
-    const size_t total = num_series();
-    r.mean.resize(total);
-    r.var.resize(total);
-    r.std_dev.resize(total);
-    r.min_v.resize(total);
-    r.max_v.resize(total);
-    r.rms.resize(total);
-    r.abs_energy.resize(total);
-    r.average_power.resize(total);
-    r.auc.resize(total);
-    r.auc_trapz.resize(total);
-    r.zero_crossing.resize(total);
-    r.burstiness.resize(total);
-    r.moments.resize(5 * total);
-    r.skewness.resize(total);
-    r.kurtosis.resize(total);
-    r.centroid.resize(total);
-
-    finalize_into("mean", r.mean.data());
-    finalize_into("var", r.var.data());
-    finalize_into("std", r.std_dev.data());
-    finalize_into("min", r.min_v.data());
-    finalize_into("max", r.max_v.data());
-    finalize_into("rms", r.rms.data());
-    finalize_into("abs_energy", r.abs_energy.data());
-    finalize_into("average_power", r.average_power.data());
-    finalize_into("auc", r.auc.data());
-    finalize_into("auc_trapz", r.auc_trapz.data());
-    finalize_into("zero_crossing", r.zero_crossing.data());
-    finalize_into("burstiness", r.burstiness.data());
-    finalize_into("moments", r.moments.data(), 4);
-    finalize_into("skewness", r.skewness.data());
-    finalize_into("kurtosis", r.kurtosis.data());
-    finalize_into("centroid", r.centroid.data());
-    return r;
-  }
 };
 
 // ------------------------------------------------------------------ //
@@ -470,7 +410,7 @@ inline double sorted_median(const double *sorted, int n) {
   if ((n & 1) != 0) {
     return sorted[n / 2];
   }
-  return 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]);
+  return 0.5 * sorted[n / 2 - 1] + 0.5 * sorted[n / 2];
 }
 
 inline double sorted_percentile_linear(const double *sorted, int n, double p) {
@@ -536,10 +476,31 @@ OrderStatsResult compute_order_stats(const T *ts, int n_series, int n_time,
     if (mask & ORDER_MAD) {
       double sum = 0.0;
       for (int t = 0; t < n_time; ++t) sum += work[t];
-      const double mu = sum / static_cast<double>(n_time);
-      double abs_sum = 0.0;
-      for (int t = 0; t < n_time; ++t) abs_sum += std::fabs(work[t] - mu);
-      res.mad[static_cast<size_t>(s)] = abs_sum / static_cast<double>(n_time);
+      double mu = sum / static_cast<double>(n_time);
+      if (!std::isfinite(mu)) {
+        const double inv_n = 1.0 / static_cast<double>(n_time);
+        mu = 0.0;
+        for (int t = 0; t < n_time; ++t) mu += work[t] * inv_n;
+      }
+      if (std::isfinite(mu)) {
+        double abs_sum = 0.0;
+        for (int t = 0; t < n_time; ++t) abs_sum += std::fabs(work[t] - mu);
+        double mad_val = abs_sum / static_cast<double>(n_time);
+        if (!std::isfinite(mad_val)) {
+          const double inv_n = 1.0 / static_cast<double>(n_time);
+          mad_val = 0.0;
+          for (int t = 0; t < n_time; ++t) {
+            const double d = std::fabs(work[t] - mu);
+            if (!std::isfinite(d)) {
+              mad_val = nan_v;
+              break;
+            }
+            mad_val += d * inv_n;
+          }
+        }
+        res.mad[static_cast<size_t>(s)] =
+            std::isfinite(mad_val) ? mad_val : nan_v;
+      }
     }
 
     if (mask & ORDER_ENTROPY) {
@@ -550,47 +511,86 @@ OrderStatsResult compute_order_stats(const T *ts, int n_series, int n_time,
         if (work[t] > hi) hi = work[t];
       }
       double rng = hi - lo;
-      if (rng == 0.0) rng = 1.0;
-      std::fill(hist.begin(), hist.end(), 0);
-      for (int t = 0; t < n_time; ++t) {
-        int b = static_cast<int>((work[t] - lo) / rng *
-                                 static_cast<double>(bins));
-        if (b < 0) b = 0;
-        if (b >= bins) b = bins - 1;
-        hist[static_cast<size_t>(b)] += 1;
+      double scale = 1.0;
+      double lo_eff = lo;
+      if (!std::isfinite(rng)) {
+        // Rescale by 0.5 when hi - lo overflows double (e.g. [-1e308, 1e308])
+        // so bin computation stays finite and never triggers UB on
+        // static_cast<int>(NaN/Inf).
+        scale = 0.5;
+        lo_eff = 0.5 * lo;
+        rng = 0.5 * hi - lo_eff;
       }
-      double H = 0.0;
-      const double inv_n = 1.0 / static_cast<double>(n_time);
-      for (int b = 0; b < bins; ++b) {
-        const int c = hist[static_cast<size_t>(b)];
-        if (c > 0) {
-          const double p = static_cast<double>(c) * inv_n;
-          H -= p * std::log(p + 1e-15);
+      if (std::isfinite(rng) && rng >= 0.0) {
+        if (rng == 0.0) rng = 1.0;
+        std::fill(hist.begin(), hist.end(), 0);
+        bool ok_hist = true;
+        const double d_bins = static_cast<double>(bins);
+        for (int t = 0; t < n_time; ++t) {
+          const double pos = (scale * work[t] - lo_eff) / rng * d_bins;
+          if (!std::isfinite(pos)) {
+            ok_hist = false;
+            break;
+          }
+          int b = 0;
+          if (pos <= 0.0) {
+            b = 0;
+          } else if (pos >= d_bins) {
+            b = bins - 1;
+          } else {
+            b = static_cast<int>(pos);
+            if (b < 0) b = 0;
+            if (b >= bins) b = bins - 1;
+          }
+          hist[static_cast<size_t>(b)] += 1;
+        }
+        if (ok_hist) {
+          double H = 0.0;
+          const double inv_n = 1.0 / static_cast<double>(n_time);
+          for (int b = 0; b < bins; ++b) {
+            const int c = hist[static_cast<size_t>(b)];
+            if (c > 0) {
+              const double p = static_cast<double>(c) * inv_n;
+              H -= p * std::log(p + 1e-15);
+            }
+          }
+          res.entropy[static_cast<size_t>(s)] = std::isfinite(H) ? H : nan_v;
         }
       }
-      res.entropy[static_cast<size_t>(s)] = H;
     }
 
     if (need_sort) {
       std::sort(work.begin(), work.end());
       const double med = detail::sorted_median(work.data(), n_time);
       if (mask & ORDER_MEDIAN) {
-        res.median[static_cast<size_t>(s)] = med;
+        res.median[static_cast<size_t>(s)] = std::isfinite(med) ? med : nan_v;
       }
       if (mask & ORDER_IQR) {
         const double q75 =
             detail::sorted_percentile_linear(work.data(), n_time, 75.0);
         const double q25 =
             detail::sorted_percentile_linear(work.data(), n_time, 25.0);
-        res.iqr[static_cast<size_t>(s)] = q75 - q25;
+        const double iqr_v = q75 - q25;
+        res.iqr[static_cast<size_t>(s)] = std::isfinite(iqr_v) ? iqr_v : nan_v;
       }
       if (mask & ORDER_MEDIAN_ABS_DEV) {
-        for (int t = 0; t < n_time; ++t) {
-          dev[static_cast<size_t>(t)] = std::fabs(work[static_cast<size_t>(t)] - med);
+        if (std::isfinite(med)) {
+          bool ok_dev = true;
+          for (int t = 0; t < n_time; ++t) {
+            const double d = std::fabs(work[static_cast<size_t>(t)] - med);
+            if (!std::isfinite(d)) {
+              ok_dev = false;
+              break;
+            }
+            dev[static_cast<size_t>(t)] = d;
+          }
+          if (ok_dev) {
+            std::sort(dev.begin(), dev.end());
+            const double md = detail::sorted_median(dev.data(), n_time);
+            res.median_abs_dev[static_cast<size_t>(s)] =
+                std::isfinite(md) ? md : nan_v;
+          }
         }
-        std::sort(dev.begin(), dev.end());
-        res.median_abs_dev[static_cast<size_t>(s)] =
-            detail::sorted_median(dev.data(), n_time);
       }
     }
   }
@@ -998,12 +998,14 @@ std::vector<BatchFeatureOutput> compute_batch_features(
       const size_t si = static_cast<size_t>(s);
       const T *row = ts + si * static_cast<size_t>(n_time);
       const double x0 = static_cast<double>(row[0]);
-      uint8_t nf = static_cast<uint8_t>(!std::isfinite(x0));
+      const double x0_sq = x0 * x0;
+      uint8_t nf =
+          static_cast<uint8_t>(!std::isfinite(x0) || !std::isfinite(x0_sq));
       double mu = x0;
       double m2 = 0.0, m3 = 0.0, m4 = 0.0;
       double mn = x0, mx = x0;
       double sab = std::fabs(x0);
-      double ssq = x0 * x0;
+      double ssq = x0_sq;
       double stx = 0.0;
       double zc = 0.0;
       double trapz = 0.0;
@@ -1033,6 +1035,10 @@ std::vector<BatchFeatureOutput> compute_batch_features(
         px = x;
       }
 
+      if (!std::isfinite(m2) || !std::isfinite(m3) || !std::isfinite(m4) ||
+          !std::isfinite(ssq)) {
+        nf = 1;
+      }
       s_nf[si] = nf;
       s_mean[si] = mu;
       s_M2[si] = m2;
@@ -1189,7 +1195,14 @@ std::vector<BatchFeatureOutput> compute_batch_features(
       if (nf > 0) {
         for (size_t s = 0; s < ns; ++s) {
           const double *p = welch_res.psd.data() + s * static_cast<size_t>(nf);
-          if (!std::isfinite(p[0])) continue;
+          bool all_finite = true;
+          for (int k = 0; k < nf; ++k) {
+            if (!std::isfinite(p[k])) {
+              all_finite = false;
+              break;
+            }
+          }
+          if (!all_finite) continue;
           double total = 0.0;
           double fsum = 0.0;
           int peak_k = 0;
@@ -1203,8 +1216,11 @@ std::vector<BatchFeatureOutput> compute_batch_features(
               peak_k = k;
             }
           }
+          if (!std::isfinite(total) || !std::isfinite(fsum)) continue;
           const double denom = (total == 0.0) ? 1.0 : total;
-          out.data[s] = fsum / denom;
+          const double mean_f = fsum / denom;
+          if (!std::isfinite(mean_f)) continue;
+          out.data[s] = mean_f;
           out.data[ns + s] = welch_res.freqs[static_cast<size_t>(peak_k)];
           out.data[2 * ns + s] = total;
         }
@@ -1216,7 +1232,14 @@ std::vector<BatchFeatureOutput> compute_batch_features(
       if (nf > 0) {
         for (size_t s = 0; s < ns; ++s) {
           const double *p = welch_res.psd.data() + s * static_cast<size_t>(nf);
-          if (!std::isfinite(p[0])) continue;
+          bool all_finite = true;
+          for (int k = 0; k < nf; ++k) {
+            if (!std::isfinite(p[k])) {
+              all_finite = false;
+              break;
+            }
+          }
+          if (!all_finite) continue;
           double total = 0.0;
           if (params.has_band) {
             for (int k = 0; k < nf; ++k) {
@@ -1226,6 +1249,7 @@ std::vector<BatchFeatureOutput> compute_batch_features(
           } else {
             for (int k = 0; k < nf; ++k) total += p[k];
           }
+          if (!std::isfinite(total)) continue;
           out.data[s] = total;
         }
       }
@@ -1236,14 +1260,24 @@ std::vector<BatchFeatureOutput> compute_batch_features(
       const int nf = welch_res.n_freq;
       if (nf > 0) {
         std::vector<double> fpow(static_cast<size_t>(nf), 1.0);
+        std::vector<double> mom_tmp(static_cast<size_t>(n_comp), nan_v);
         for (size_t s = 0; s < ns; ++s) {
           const double *p = welch_res.psd.data() + s * static_cast<size_t>(nf);
-          if (!std::isfinite(p[0])) continue;
+          bool all_finite = true;
+          for (int k = 0; k < nf; ++k) {
+            if (!std::isfinite(p[k])) {
+              all_finite = false;
+              break;
+            }
+          }
+          if (!all_finite) continue;
           double total = 0.0;
           for (int k = 0; k < nf; ++k) total += p[k];
-          out.data[s] = total;
+          if (!std::isfinite(total)) continue;
+          mom_tmp[0] = total;
           const double denom = (total == 0.0) ? 1.0 : total;
           std::fill(fpow.begin(), fpow.end(), 1.0);
+          bool moms_ok = true;
           for (int m = 1; m <= params.order; ++m) {
             double acc = 0.0;
             for (int k = 0; k < nf; ++k) {
@@ -1251,7 +1285,17 @@ std::vector<BatchFeatureOutput> compute_batch_features(
                   welch_res.freqs[static_cast<size_t>(k)];
               acc += fpow[static_cast<size_t>(k)] * p[k];
             }
-            out.data[static_cast<size_t>(m) * ns + s] = acc / denom;
+            const double val = acc / denom;
+            if (!std::isfinite(val)) {
+              moms_ok = false;
+              break;
+            }
+            mom_tmp[static_cast<size_t>(m)] = val;
+          }
+          if (!moms_ok) continue;
+          for (int m = 0; m <= params.order; ++m) {
+            out.data[static_cast<size_t>(m) * ns + s] =
+                mom_tmp[static_cast<size_t>(m)];
           }
         }
       }

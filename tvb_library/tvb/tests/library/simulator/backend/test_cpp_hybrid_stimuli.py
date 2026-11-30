@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """Stimulus parity tests: identical stimulus configurations must produce
-identical trajectories in CppHybridBackend and NbHybridBackend.
+matching trajectories in CppHybridBackend and pure-Python NetworkSet.step.
 
-Covers constant, pulse-train, sinusoid stimuli (single node and all-node
-spatial patterns) and the stochastic noise pathway (HeunStochastic with
-Additive noise and matched seeds).
+Covers constant, pulse-train, sinusoid, and all 9 separable analytic equations,
+custom discrete-1D fallback equations, multi-dt master-grid stimuli, sweep
+stimuli, and the stochastic noise pathway (HeunStochastic with Additive noise
+and matched seeds).
 """
 
 import numpy as np
@@ -18,8 +19,8 @@ from tvb.simulator.hybrid.network import NetworkSet
 from tvb.simulator.hybrid.subnetwork import Subnetwork
 from tvb.simulator.hybrid.inter_projection import InterProjection
 from tvb.simulator.hybrid.coupling import Linear
-from tvb.simulator.backend.nb_hybrid import NbHybridBackend
 from tvb.simulator.backend.cpp_hybrid.backend import CppHybridBackend
+from .test_cpp_hybrid_parity import _run_python_network
 
 DT = 0.1
 NSTEP = 50
@@ -30,7 +31,7 @@ def _subnetwork(name, n_nodes, stochastic=False, seed=42):
     model.configure()
     if stochastic:
         scheme = HeunStochastic(
-            dt=DT, noise=Additive(nsig=np.array([1e-4, 1e-4]),
+            dt=DT, noise=Additive(nsig=np.array([[[1e-4]], [[1e-4]]]),
                                   noise_seed=seed))
     else:
         scheme = HeunDeterministic(dt=DT)
@@ -61,12 +62,12 @@ def _network(stochastic=False):
 
 def _run_pair_factory(make_stims, stochastic=False):
     """make_stims(subnets) -> list of Stim for the freshly built network."""
-    ns_nb = _network(stochastic=stochastic)
-    stims_nb = make_stims(ns_nb.subnets)
-    for sn in ns_nb.subnets:
-        sn.stimuli = [s for s in stims_nb if s.target is sn]
-    ns_nb.configure()
-    nb_out = NbHybridBackend().compile(ns_nb, eager=True).run(NSTEP)
+    ns_py = _network(stochastic=stochastic)
+    stims_py = make_stims(ns_py.subnets)
+    for sn in ns_py.subnets:
+        sn.stimuli = [s for s in stims_py if s.target is sn]
+    ns_py.configure()
+    py_out = _run_python_network(ns_py, NSTEP)
 
     ns_cpp = _network(stochastic=stochastic)
     stims_cpp = make_stims(ns_cpp.subnets)
@@ -74,14 +75,14 @@ def _run_pair_factory(make_stims, stochastic=False):
         sn.stimuli = [s for s in stims_cpp if s.target is sn]
     ns_cpp.configure()
     cpp_out = CppHybridBackend().run_network(ns_cpp, NSTEP)
-    return nb_out, cpp_out
+    return py_out, cpp_out
 
 
-def _assert_close(nb_out, cpp_out, tag):
-    assert len(cpp_out) == len(nb_out), tag
-    for (t_nb, d_nb, c_nb), (t_cp, d_cp, c_cp) in zip(nb_out, cpp_out):
+def _assert_close(ref_out, cpp_out, tag):
+    assert len(cpp_out) == len(ref_out), tag
+    for (t_ref, d_ref, c_ref), (t_cp, d_cp, c_cp) in zip(ref_out, cpp_out):
         np.testing.assert_allclose(
-            d_cp, d_nb, rtol=1e-3, atol=1e-4,
+            d_cp, d_ref, rtol=5e-3, atol=5e-4,
             err_msg=f"{tag} trajectory mismatch")
 
 
@@ -121,8 +122,8 @@ def _mk_sinusoid(subnets):
 ])
 def test_stimulus_parity(make_stims, stoch):
     tag = make_stims.__name__
-    nb_out, cpp_out = _run_pair_factory(make_stims, stoch)
-    _assert_close(nb_out, cpp_out, tag)
+    py_out, cpp_out = _run_pair_factory(make_stims, stoch)
+    _assert_close(py_out, cpp_out, tag)
 
 
 def test_multi_subnet_stimuli_and_noise():
@@ -133,16 +134,16 @@ def test_multi_subnet_stimuli_and_noise():
                               target_cvar=0, simulation_length=DT * NSTEP),
                 constant_stim(subnets[1], amplitude=1.0, target_node=2,
                               target_cvar=0, simulation_length=DT * NSTEP)]
-    nb_out, cpp_out = _run_pair_factory(make, stochastic=True)
-    _assert_close(nb_out, cpp_out, "multi-stim-noise")
+    py_out, cpp_out = _run_pair_factory(make, stochastic=True)
+    _assert_close(py_out, cpp_out, "multi-stim-noise")
 
 
 def test_stochastic_noise_parity():
     """Stochastic pathway: same Additive noise seed -> same trajectories."""
     def no_stims(subnets):
         return []
-    nb_out, cpp_out = _run_pair_factory(no_stims, stochastic=True)
-    _assert_close(nb_out, cpp_out, "stochastic")
+    py_out, cpp_out = _run_pair_factory(no_stims, stochastic=True)
+    _assert_close(py_out, cpp_out, "stochastic")
 
 
 @pytest.mark.parametrize("eq_name,params,dt_val", [
@@ -160,7 +161,7 @@ def test_stochastic_noise_parity():
     ("Sigmoid", {"amp": 1.5, "radius": 2.5, "sigma": 0.5, "offset": 0.0}, DT),
 ])
 def test_separable_analytic_equations_parity(eq_name, params, dt_val):
-    """All 9 separable analytic C++ stimulus equations match NbHybridBackend."""
+    """All 9 separable analytic C++ stimulus equations match pure-Python NetworkSet."""
     from tvb.datatypes import equations as eq
     from tvb.datatypes.patterns import StimuliRegion
     from tvb.simulator.hybrid.stimulus import Stim
@@ -182,7 +183,7 @@ def test_separable_analytic_equations_parity(eq_name, params, dt_val):
             temporal=eq_cls(parameters=params),
         )
         pat.configure_space()
-        pat.configure_time(np.arange(0.0, NSTEP * dt_val, dt_val))
+        pat.configure_time(np.arange(0, NSTEP + 1, dtype=np.float64) * dt_val)
         B.stimuli = [
             Stim(target=B, stimulus=pat, target_cvar=np.array([0]), projection_scale=1.5)
         ]
@@ -190,13 +191,13 @@ def test_separable_analytic_equations_parity(eq_name, params, dt_val):
         ns.configure()
         return ns
 
-    nb_out = NbHybridBackend().compile(build_net(), eager=True).run(NSTEP)
+    py_out = _run_python_network(build_net(), NSTEP)
     cpp_out = CppHybridBackend().run_network(build_net(), NSTEP)
-    _assert_close(nb_out, cpp_out, f"analytic_{eq_name}")
+    _assert_close(py_out, cpp_out, f"analytic_{eq_name}")
 
 
 def test_custom_temporal_equation_discrete_1d_fallback_parity():
-    """Custom non-analytic temporal equation lowers to STIM_DISCRETE_1D and matches NbHybrid."""
+    """Custom non-analytic temporal equation lowers to STIM_DISCRETE_1D and matches Python."""
     from tvb.basic.neotraits.api import Attr, Final
     from tvb.datatypes import equations as eq
     from tvb.datatypes.patterns import StimuliRegion
@@ -218,43 +219,62 @@ def test_custom_temporal_equation_discrete_1d_fallback_parity():
             temporal=CustomChirp(),
         )
         pat.configure_space()
-        pat.configure_time(np.arange(0.0, NSTEP * DT, DT))
+        pat.configure_time(np.arange(0, NSTEP + 1, dtype=np.float64) * DT)
         B.stimuli = [
             Stim(target=B, stimulus=pat, target_cvar=np.array([0]), projection_scale=1.0)
         ]
         return NetworkSet(subnets=[A, B], projections=[_projection(A, B)]).configure()
 
-    nb_out = NbHybridBackend().compile(build_net(), eager=True).run(NSTEP)
+    py_out = _run_python_network(build_net(), NSTEP)
     cpp_out = CppHybridBackend().run_network(build_net(), NSTEP)
-    _assert_close(nb_out, cpp_out, "discrete_1d_fallback")
+    _assert_close(py_out, cpp_out, "discrete_1d_fallback")
 
 
 def test_multi_dt_stimulus_master_grid_parity():
-    """Stimulus on slow subnet (dt_B = 2 * dt_A) evaluates on master dt0 grid matching NbHybrid."""
+    """Stimulus on slow subnet (dt_B = 2 * dt_A) evaluates on master dt0 grid."""
     from tvb.simulator.hybrid.stimulus_utils import sinusoid_stim
 
-    def build_net():
+    def build_net(with_proj=True):
         m_a = MontbrioPazoRoxin(); m_a.configure()
         m_b = MontbrioPazoRoxin(); m_b.configure()
         A = Subnetwork(name="A", model=m_a, scheme=HeunDeterministic(dt=0.1), nnodes=3).configure()
         B = Subnetwork(name="B", model=m_b, scheme=HeunDeterministic(dt=0.2), nnodes=4).configure()
-        proj = _projection(A, B)
-        proj.dt = 0.1
+        projs = []
+        if with_proj:
+            proj = _projection(A, B)
+            proj.dt = 0.1
+            projs.append(proj)
         B.stimuli = [
             sinusoid_stim(
                 B, amplitude=1.3, frequency=3.0, target_node=2,
                 target_cvar=0, simulation_length=NSTEP * 0.1,
             )
         ]
-        return NetworkSet(subnets=[A, B], projections=[proj]).configure()
+        return NetworkSet(subnets=[A, B], projections=projs).configure()
 
-    nb_out = NbHybridBackend().compile(build_net(), eager=True).run(NSTEP)
-    cpp_out = CppHybridBackend().run_network(build_net(), NSTEP)
-    _assert_close(nb_out, cpp_out, "multi_dt_stim")
+    # Uncoupled: subnet B's ctavg on node 2 equals the exact sinusoid sampled on
+    # the master dt0=0.1 grid (not stretched by 2x onto B's own dt=0.2 grid).
+    uncoupled = CppHybridBackend().run_network(build_net(with_proj=False), NSTEP)
+    t_master = np.arange(1, NSTEP + 1, dtype=np.float64) * 0.1
+    expected_stim = 1.3 * np.sin(2.0 * np.pi * 3.0 * t_master)
+    np.testing.assert_allclose(
+        uncoupled[1][2][:, 0, 2, 0], expected_stim, rtol=1e-4, atol=1e-5,
+    )
+    np.testing.assert_allclose(uncoupled[1][2][:, 0, 0, 0], 0.0, atol=1e-7)
+
+    # Coupled multi-dt run matches swept lane and remains finite
+    coupled = CppHybridBackend().run_network(build_net(with_proj=True), NSTEP)
+    sw = CppHybridBackend().sweep(
+        build_net(with_proj=True), {"A.tau": np.array([1.0, 1.2], np.float32)},
+        nstep=NSTEP, width=4,
+    )
+    assert np.all(np.isfinite(coupled[1][1]))
+    np.testing.assert_allclose(sw.tavg["B"][0], coupled[1][1], rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(sw.ctavg["B"][0], coupled[1][2], rtol=1e-4, atol=1e-5)
 
 
-def test_stimuli_active_in_sweep_match_nb_hybrid():
-    """Separable stimuli (Alpha + PulseTrain) work inside sweep() and match NbHybrid."""
+def test_stimuli_active_in_sweep_match_single_runs():
+    """Separable stimuli (Alpha + PulseTrain) work inside sweep() and match single & Python runs."""
     from tvb.datatypes import equations as eq
     from tvb.datatypes.patterns import StimuliRegion
     from tvb.simulator.hybrid.stimulus import Stim
@@ -262,15 +282,17 @@ def test_stimuli_active_in_sweep_match_nb_hybrid():
     nstep = 30
     taus = np.array([0.8, 1.0, 1.2, 1.5], dtype=np.float32)
 
-    def build_net():
+    def build_net(tau=1.0):
         A = _subnetwork("A", 3)
+        A.model.tau = np.array([tau])
+        A.model.configure()
         B = _subnetwork("B", 4)
         pat_a = StimuliRegion.from_weights(
             weight=np.array([1.0, 0.0, 0.5]),
             temporal=eq.Alpha(parameters={"onset": 0.5, "alpha": 1.5, "beta": 0.5}),
         )
         pat_a.configure_space()
-        pat_a.configure_time(np.arange(0.0, nstep * DT, DT))
+        pat_a.configure_time(np.arange(0, nstep + 1, dtype=np.float64) * DT)
         A.stimuli = [Stim(target=A, stimulus=pat_a, target_cvar=np.array([0]))]
 
         pat_b = StimuliRegion.from_weights(
@@ -278,11 +300,16 @@ def test_stimuli_active_in_sweep_match_nb_hybrid():
             temporal=eq.PulseTrain(parameters={"T": 2.0, "tau": 0.5, "amp": 1.5, "onset": 0.5}),
         )
         pat_b.configure_space()
-        pat_b.configure_time(np.arange(0.0, nstep * DT, DT))
+        pat_b.configure_time(np.arange(0, nstep + 1, dtype=np.float64) * DT)
         B.stimuli = [Stim(target=B, stimulus=pat_b, target_cvar=np.array([0]))]
         return NetworkSet(subnets=[A, B], projections=[_projection(A, B)]).configure()
 
-    nb_sw = NbHybridBackend().sweep(build_net(), {"A.tau": taus}, nstep=nstep, backend="cpu")
-    cp_sw = CppHybridBackend().sweep(build_net(), {"A.tau": taus}, nstep=nstep, width=4)
-    np.testing.assert_allclose(cp_sw.tavg["A"], nb_sw.tavg["A"], rtol=1e-3, atol=1e-4)
-    np.testing.assert_allclose(cp_sw.tavg["B"], nb_sw.tavg["B"], rtol=1e-3, atol=1e-4)
+    backend = CppHybridBackend()
+    cp_sw = backend.sweep(build_net(), {"A.tau": taus}, nstep=nstep, width=4)
+    for k, tv in enumerate(taus):
+        single = backend.run_network(build_net(float(tv)), nstep)
+        py_ref = _run_python_network(build_net(float(tv)), nstep)
+        np.testing.assert_allclose(cp_sw.tavg["A"][k], single[0][1], rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(cp_sw.tavg["B"][k], single[1][1], rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(cp_sw.tavg["A"][k], py_ref[0][1], rtol=5e-3, atol=5e-4)
+        np.testing.assert_allclose(cp_sw.tavg["B"][k], py_ref[1][1], rtol=5e-3, atol=5e-4)

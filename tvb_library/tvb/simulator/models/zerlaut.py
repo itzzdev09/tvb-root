@@ -388,14 +388,8 @@ class ZerlautAdaptationFirstOrder(Model):
     _nvar = 5
     cvar = numpy.array([0], dtype=numpy.int32)
 
-    # nb-hybrid: use custom Zerlaut Mako template — do NOT add state_variable_dfuns
-    _nb_hybrid_custom_template = "nb-zerlaut-dfun.py.mako"
-    # nb-hybrid: coupling_terms needed by backend infrastructure for array sizing
+    # coupling_terms needed by hybrid backend infrastructure for array sizing
     coupling_terms = ['Coupling_Term']
-    # NOTE: local_coupling (lc_E, lc_I) is used in the Python dfun but not yet
-    # passed to the Mako template.  When local_coupling support is added to the
-    # hybrid backend, lc_E and lc_I must be injected into Fe_ext and Fi_ext in the
-    # template (see Python dfun for reference).
 
     def dfun(self, state_variables, coupling, local_coupling=0.00):
         r"""
@@ -596,14 +590,6 @@ class ZerlautAdaptationFirstOrder(Model):
 
 class ZerlautAdaptationSecondOrder(ZerlautAdaptationFirstOrder):
     r"""
-    .. note::
-        **nb-hybrid Numba backend**: This model uses a custom Mako template
-        (``nb-zerlaut-dfun.py.mako``, inherited via ``_nb_hybrid_custom_template``).
-        The second-order model additionally emits numerical-derivative helpers
-        (finite differences of the transfer function) as ``@njit`` functions.
-        Do NOT add ``state_variable_dfuns`` / ``parameter_names`` /
-        ``dfun_intermediates`` metadata; the Ralph loop should skip it entirely.
-
     **References**:
     .. [ZD_2018]  Zerlaut, Y., Chemla, S., Chavane, F. et al. *Modeling mesoscopic cortical dynamics using a mean-field
     model of conductance-based networks of adaptive

@@ -76,6 +76,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 namespace cph {
@@ -146,6 +147,200 @@ inline std::array<float, 4> philox4x32_normals(std::array<uint32_t, 4> ctr,
   box_muller_pair(r[2], r[3], z[2], z[3]);
   return z;
 }
+
+// SplitMix64 mixing helper for deriving independent 64-bit Philox keys from
+// (seed, logical_sweep_idx).
+inline uint64_t splitmix64_mix(uint64_t x) {
+  x += 0x9E3779B97F4A7C15ull;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+  return x ^ (x >> 31);
+}
+
+// Derive a deterministic 64-bit Philox key from (seed, logical_sweep_idx).
+// When logical_sweep_idx == 0 (single run or shared_noise sweep), preserves
+// `seed` directly so single-run and shared-noise streams match `rng_engine`.
+inline uint64_t philox4x32_sweep_key(uint64_t seed,
+                                     uint64_t logical_sweep_idx) {
+  if (logical_sweep_idx == 0) return seed;
+  return splitmix64_mix(seed ^ splitmix64_mix(logical_sweep_idx));
+}
+
+// Generate 4 independent N(0, 1) float32 draws keyed strictly on
+// (seed, logical_sweep_idx, subnet_idx, subnet_local_step, elem_quad_idx),
+// where subnet_local_step = t1 / K_j (never master t_abs or worker thread id).
+inline std::array<float, 4> philox4x32_subnet_normals(
+    uint64_t seed,
+    uint64_t logical_sweep_idx,
+    uint32_t subnet_idx,
+    uint64_t subnet_local_step,
+    uint32_t elem_quad_idx) {
+  const uint64_t k = philox4x32_sweep_key(seed, logical_sweep_idx);
+  const std::array<uint32_t, 2> key = {
+      static_cast<uint32_t>(k & 0xFFFFFFFFull),
+      static_cast<uint32_t>(k >> 32)};
+  const std::array<uint32_t, 4> ctr = {
+      static_cast<uint32_t>(subnet_local_step & 0xFFFFFFFFull),
+      static_cast<uint32_t>(subnet_local_step >> 32),
+      elem_quad_idx,
+      subnet_idx};
+  return philox4x32_normals(ctr, key);
+}
+
+// ============================================================================
+// Exact Bit-for-Bit NumPy Legacy MT19937 (`numpy.random.RandomState`)
+// ============================================================================
+// Matches NumPy's `mt19937_seed` / `mt19937_next32` / `legacy_double` /
+// `legacy_gauss` (Marsaglia polar method with cached_gauss = f * x1 and
+// returned value = f * x2) bit-for-bit, with zero Python callbacks in hot path.
+
+struct NumPyMT19937State {
+  std::array<uint32_t, 624> key{};
+  int pos = 624;
+  int has_gauss = 0;
+  double cached_gauss = 0.0;
+
+  bool operator==(const NumPyMT19937State &other) const {
+    return key == other.key && pos == other.pos &&
+           has_gauss == other.has_gauss &&
+           cached_gauss == other.cached_gauss;
+  }
+  bool operator!=(const NumPyMT19937State &other) const {
+    return !(*this == other);
+  }
+};
+
+class NumPyMT19937 {
+ public:
+  explicit NumPyMT19937(uint32_t seed_val = 42u) { seed(seed_val); }
+
+  void seed(uint32_t seed_val) {
+    key_[0] = seed_val;
+    for (int i = 1; i < 624; ++i) {
+      const uint32_t prev = key_[static_cast<size_t>(i - 1)];
+      key_[static_cast<size_t>(i)] = static_cast<uint32_t>(
+          1812433253u * (prev ^ (prev >> 30)) + static_cast<uint32_t>(i));
+    }
+    pos_ = 624;
+    has_gauss_ = 0;
+    cached_gauss_ = 0.0;
+  }
+
+  void set_state(const NumPyMT19937State &st) {
+    if (st.pos < 0 || st.pos > 624) {
+      throw std::invalid_argument(
+          "NumPyMT19937::set_state: pos must be in [0, 624]");
+    }
+    if (st.has_gauss != 0 && st.has_gauss != 1) {
+      throw std::invalid_argument(
+          "NumPyMT19937::set_state: has_gauss must be 0 or 1");
+    }
+    if (st.has_gauss && !std::isfinite(st.cached_gauss)) {
+      throw std::invalid_argument(
+          "NumPyMT19937::set_state: cached_gauss must be finite when has_gauss == 1");
+    }
+    key_ = st.key;
+    pos_ = st.pos;
+    has_gauss_ = st.has_gauss;
+    cached_gauss_ = st.cached_gauss;
+  }
+
+  NumPyMT19937State get_state() const {
+    NumPyMT19937State st;
+    st.key = key_;
+    st.pos = pos_;
+    st.has_gauss = has_gauss_;
+    st.cached_gauss = cached_gauss_;
+    return st;
+  }
+
+  uint32_t next_uint32() {
+    constexpr int kN = 624;
+    constexpr int kM = 397;
+    constexpr uint32_t kMatrixA = 0x9908b0dfu;
+    constexpr uint32_t kUpperMask = 0x80000000u;
+    constexpr uint32_t kLowerMask = 0x7fffffffu;
+
+    if (pos_ == kN) {
+      uint32_t y = 0;
+      int i = 0;
+      for (; i < kN - kM; ++i) {
+        y = (key_[static_cast<size_t>(i)] & kUpperMask) |
+            (key_[static_cast<size_t>(i + 1)] & kLowerMask);
+        key_[static_cast<size_t>(i)] =
+            key_[static_cast<size_t>(i + kM)] ^ (y >> 1) ^
+            ((y & 1u) ? kMatrixA : 0u);
+      }
+      for (; i < kN - 1; ++i) {
+        y = (key_[static_cast<size_t>(i)] & kUpperMask) |
+            (key_[static_cast<size_t>(i + 1)] & kLowerMask);
+        key_[static_cast<size_t>(i)] =
+            key_[static_cast<size_t>(i + (kM - kN))] ^ (y >> 1) ^
+            ((y & 1u) ? kMatrixA : 0u);
+      }
+      y = (key_[kN - 1] & kUpperMask) | (key_[0] & kLowerMask);
+      key_[kN - 1] =
+          key_[kM - 1] ^ (y >> 1) ^ ((y & 1u) ? kMatrixA : 0u);
+      pos_ = 0;
+    }
+
+    uint32_t y = key_[static_cast<size_t>(pos_++)];
+    y ^= (y >> 11);
+    y ^= (y << 7) & 0x9d2c5680u;
+    y ^= (y << 15) & 0xefc60000u;
+    y ^= (y >> 18);
+    return y;
+  }
+
+  double next_double() {
+    const int32_t a = static_cast<int32_t>(next_uint32() >> 5);
+    const int32_t b = static_cast<int32_t>(next_uint32() >> 6);
+    return (static_cast<double>(a) * 67108864.0 + static_cast<double>(b)) /
+           9007199254740992.0;
+  }
+
+  double next_gauss() {
+    if (has_gauss_) {
+      const double tmp = cached_gauss_;
+      has_gauss_ = 0;
+      cached_gauss_ = 0.0;
+      return tmp;
+    }
+    double f = 0.0;
+    double x1 = 0.0;
+    double x2 = 0.0;
+    double r2 = 0.0;
+    do {
+      x1 = 2.0 * next_double() - 1.0;
+      x2 = 2.0 * next_double() - 1.0;
+      r2 = x1 * x1 + x2 * x2;
+    } while (r2 >= 1.0 || r2 == 0.0);
+    f = std::sqrt(-2.0 * std::log(r2) / r2);
+    cached_gauss_ = f * x1;
+    has_gauss_ = 1;
+    return f * x2;
+  }
+
+  void fill_normals_f64(double *out, size_t n) {
+    if (!out) return;
+    for (size_t i = 0; i < n; ++i) {
+      out[i] = next_gauss();
+    }
+  }
+
+  void fill_normals_f32(float *out, size_t n) {
+    if (!out) return;
+    for (size_t i = 0; i < n; ++i) {
+      out[i] = static_cast<float>(next_gauss());
+    }
+  }
+
+ private:
+  std::array<uint32_t, 624> key_{};
+  int pos_ = 624;
+  int has_gauss_ = 0;
+  double cached_gauss_ = 0.0;
+};
 
 template <int W>
 struct rng_state {

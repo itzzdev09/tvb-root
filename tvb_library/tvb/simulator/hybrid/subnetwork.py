@@ -42,6 +42,8 @@ tvb.simulator.hybrid.network : NetworkSet container
 tvb.simulator.hybrid.intra_projection : IntraProjection
 """
 
+from __future__ import annotations
+
 import numpy as np
 from typing import List
 import tvb.basic.neotraits.api as t
@@ -55,6 +57,11 @@ from tvb.simulator.monitors import (
 
 from .recorder import Recorder
 from .intra_projection import IntraProjection
+from .local_projection import (
+    LocalConnectivityProjection,
+    pool_surface_to_rois,
+    broadcast_rois_to_surface,
+)
 
 
 class Subnetwork(t.HasTraits):
@@ -96,14 +103,57 @@ class Subnetwork(t.HasTraits):
         output in original connectome order rather than concatenated subnetwork
         order.  Must satisfy ``len(node_indices) == nnodes``.""",
     )
+    local_connectivity = t.Attr(
+        field_type=LocalConnectivityProjection,
+        required=False,
+        default=None,
+        label="Local connectivity projection",
+        doc="""Optional instantaneous local (surface) connectivity projection
+        whose effective CSR matrix is passed as ``local_coupling`` to
+        ``model.dfun`` at every integrator stage.""",
+    )
+    surface_region_mapping = t.NArray(
+        dtype=int,
+        required=False,
+        label="Surface region mapping",
+        doc="""Optional 1D integer array of length ``nnodes`` mapping each node
+        (cortical vertex or unmapped subcortical ROI) to its macro-scale ROI
+        index in ``[0, n_rois)``.""",
+    )
+    n_rois: int = t.Int(
+        default=0,
+        required=False,
+        label="Number of ROIs",
+        doc="""Number of macro-scale ROIs used for surface-to-ROI pooling and
+        ROI-to-surface broadcasting when ``surface_region_mapping`` is set.""",
+    )
+    n_vertices: int = t.Int(
+        default=0,
+        required=False,
+        label="Number of cortical vertices",
+        doc="""Number of cortical surface vertices (``<= nnodes``); any
+        trailing ``nnodes - n_vertices`` nodes represent unmapped subcortical
+        ROIs padded with zero rows/columns in the local connectivity matrix.""",
+    )
+
+    def _is_roi_intra_projection(self, proj: IntraProjection) -> bool:
+        """Return True if an IntraProjection operates in macro-scale ROI space."""
+        return (
+            self.surface_region_mapping is not None
+            and self.n_rois > 0
+            and proj.weights.shape == (self.n_rois, self.n_rois)
+        )
 
     def configure(self, simulation_length=None):
-        """Configure the subnetwork's model, intra-projection buffers, and stimuli.
+        """Configure the subnetwork's model, local connectivity, intra-projection buffers, and stimuli.
 
         Calls ``model.configure()`` and then configures the history buffer of
         every ``IntraProjection`` attached to this subnetwork.  When
-        ``simulation_length`` is provided, all owned stimuli are configured
-        as well.  Must be called before the first integration step.
+        ``local_connectivity`` is attached, configures it for ``nnodes`` and
+        adopts any unset surface mapping metadata (``surface_region_mapping``,
+        ``n_rois``, ``n_vertices``).  When ``simulation_length`` is provided,
+        all owned stimuli are configured as well.  Must be called before the
+        first integration step.
 
         Parameters
         ----------
@@ -121,6 +171,43 @@ class Subnetwork(t.HasTraits):
                 f"Subnetwork '{self.name}': node_indices length "
                 f"{len(self.node_indices)} does not match nnodes={self.nnodes}."
             )
+        if self.local_connectivity is not None:
+            self.local_connectivity.configure(n_nodes=self.nnodes)
+            if (
+                self.surface_region_mapping is None
+                and self.local_connectivity.region_mapping is not None
+            ):
+                self.surface_region_mapping = self.local_connectivity.region_mapping
+            if self.n_rois == 0 and self.local_connectivity.n_rois > 0:
+                self.n_rois = self.local_connectivity.n_rois
+            if self.n_vertices == 0 and self.local_connectivity.n_vertices > 0:
+                self.n_vertices = self.local_connectivity.n_vertices
+
+        if self.n_vertices < 0 or self.n_vertices > self.nnodes:
+            raise ValueError(
+                f"Subnetwork '{self.name}': n_vertices ({self.n_vertices}) "
+                f"must be in [0, {self.nnodes}]."
+            )
+
+        if self.surface_region_mapping is not None:
+            rm = np.asarray(self.surface_region_mapping, dtype=int)
+            if rm.ndim != 1 or len(rm) != self.nnodes:
+                raise ValueError(
+                    f"Subnetwork '{self.name}': surface_region_mapping length "
+                    f"{len(rm) if rm.ndim == 1 else rm.shape} does not match "
+                    f"nnodes={self.nnodes}."
+                )
+            if self.n_rois <= 0:
+                raise ValueError(
+                    f"Subnetwork '{self.name}': n_rois must be > 0 when "
+                    f"surface_region_mapping is set (got {self.n_rois})."
+                )
+            if rm.size > 0 and (rm.min() < 0 or rm.max() >= self.n_rois):
+                raise ValueError(
+                    f"Subnetwork '{self.name}': surface_region_mapping entries "
+                    f"must be in [0, {self.n_rois}), got range [{rm.min()}, {rm.max()}]."
+                )
+
         self.model.configure()
         self.scheme._clamped_integration_state_variable_indices = (
             self.scheme.clamped_state_variable_indices
@@ -144,7 +231,12 @@ class Subnetwork(t.HasTraits):
             # Set model reference for cvar name resolution (if using named cvars)
             if hasattr(p, "set_model_for_cvar_resolution"):
                 p.set_model_for_cvar_resolution(self.model)
-            p.configure_buffer(self.model.nvar, self.nnodes, self.model.number_of_modes)
+            proj_n_nodes = (
+                self.n_rois if self._is_roi_intra_projection(p) else self.nnodes
+            )
+            p.configure_buffer(
+                self.model.nvar, proj_n_nodes, self.model.number_of_modes
+            )
         # Configure owned stimuli
         if simulation_length is not None:
             for stim in self.stimuli:
@@ -250,6 +342,59 @@ class Subnetwork(t.HasTraits):
         """
         return np.zeros((self.model.cvar.size,) + self.var_shape)
 
+    def init_projection_buffers(self, x: np.ndarray):
+        """Initialize history buffers of all intra-projections attached to this subnetwork.
+
+        For intra-projections operating in ROI space, ``x`` is pooled via
+        :func:`pool_surface_to_rois` before filling the history buffer.
+
+        Parameters
+        ----------
+        x : ndarray, shape (nvar, nnodes, modes)
+            Initial state array for this subnetwork.
+        """
+        if not self.projections:
+            return
+        x_roi = None
+        for p in self.projections:
+            if self._is_roi_intra_projection(p):
+                if x_roi is None:
+                    x_roi = pool_surface_to_rois(
+                        x, self.surface_region_mapping, self.n_rois
+                    )
+                src = x_roi
+            else:
+                src = x
+            for t in range(p._horizon):
+                p.update_buffer(src, t)
+
+    def update_projection_buffers(self, step: int, nx: np.ndarray):
+        """Update history buffers of all attached intra-projections with post-integration state.
+
+        For intra-projections operating in ROI space, ``nx`` is pooled via
+        :func:`pool_surface_to_rois` before writing into the history buffer.
+
+        Parameters
+        ----------
+        step : int
+            Current simulation step index.
+        nx : ndarray, shape (nvar, nnodes, modes)
+            Post-integration state array for this subnetwork.
+        """
+        if not self.projections:
+            return
+        nx_roi = None
+        for p in self.projections:
+            if self._is_roi_intra_projection(p):
+                if nx_roi is None:
+                    nx_roi = pool_surface_to_rois(
+                        nx, self.surface_region_mapping, self.n_rois
+                    )
+                src = nx_roi
+            else:
+                src = nx
+            p.update_buffer(src, step)
+
     def cfun(self, step: int, x: np.ndarray) -> np.ndarray:
         """Compute internal coupling within the subnetwork.
 
@@ -273,18 +418,43 @@ class Subnetwork(t.HasTraits):
         # Apply projections using buffers from previous state.
         # Buffer updates happen AFTER integration in NetworkSet.step()
         # to match classic TVB which stores post-integration state.
+        x_roi = None
+        roi_c = None
         for p in self.projections:
-            p.apply(internal_c, step, self.model.number_of_modes, x_i=x)
+            if self._is_roi_intra_projection(p):
+                if x_roi is None:
+                    x_roi = pool_surface_to_rois(
+                        x, self.surface_region_mapping, self.n_rois
+                    )
+                if roi_c is None:
+                    roi_c = np.zeros(
+                        (
+                            self.model.cvar.size,
+                            self.n_rois,
+                            self.model.number_of_modes,
+                        ),
+                        dtype=internal_c.dtype,
+                    )
+                p.apply(roi_c, step, self.model.number_of_modes, x_i=x_roi)
+            else:
+                p.apply(internal_c, step, self.model.number_of_modes, x_i=x)
+
+        if roi_c is not None:
+            internal_c += broadcast_rois_to_surface(
+                roi_c, self.surface_region_mapping
+            )
 
         return internal_c
 
-    def step(self, step, x, c):
+    def step(self, step, x, c=None):
         """Advance the subnetwork by one integration time step.
 
         Computes intra-subnetwork coupling from the projection history buffers
         (``cfun``), adds the externally supplied inter-subnetwork coupling
-        ``c``, invokes the integration scheme, notifies all attached monitors,
-        and returns the new state.
+        ``c``, invokes the integration scheme (passing any attached
+        ``local_connectivity.effective_matrix`` as ``local_coupling`` at every
+        integrator stage), notifies all attached monitors, and returns the
+        new state.
 
         Parameters
         ----------
@@ -293,9 +463,10 @@ class Subnetwork(t.HasTraits):
             delay lookups and to monitors for time-stamping.
         x : ndarray
             Current state array, shape ``(nvar, nnodes, modes)``.
-        c : ndarray
+        c : ndarray, optional
             External (inter-subnetwork) coupling array supplied by
-            ``NetworkSet.cfun``, shape ``(ncvar, nnodes, modes)``.
+            ``NetworkSet.cfun``, shape ``(ncvar, nnodes, modes)``.  When
+            *None*, zero external coupling is assumed.
 
         Returns
         -------
@@ -315,8 +486,13 @@ class Subnetwork(t.HasTraits):
             stim_coupling = stim.get_coupling(step)
             internal_c[stim.target_cvar] += stim_coupling
         # Add internal coupling (with stimuli) to external coupling
-        total_c = c + internal_c
-        nx = self.scheme.scheme(x, self.model.dfun, total_c, 0.0, 0.0)
+        total_c = internal_c if c is None else (c + internal_c)
+        local_coupling = (
+            self.local_connectivity.effective_matrix
+            if self.local_connectivity is not None
+            else 0.0
+        )
+        nx = self.scheme.scheme(x, self.model.dfun, total_c, local_coupling, 0.0)
         self.scheme.bound_and_clamp(nx)
         # Record monitored variables
         for monitor in self.monitors:

@@ -1183,7 +1183,7 @@ def assemble_global_monitor_outputs(
     if plan.has_py_bold or plan.has_py_tavg or plan.need_py_sn_tavg:
         outputs = aggregate_raw_outputs_fn(outputs, plan.chunk_size)
     # Substitute Raw() placeholder for kernel-handled monitors not in
-    # nb_hybrid's kernel_streams shortcut, then overwrite from kernel_streams.
+    # HybridLegacy's kernel_streams shortcut, then overwrite from kernel_streams.
     proxy_mons = [
         (
             Raw()

@@ -66,24 +66,63 @@ def _as_timeremoved(ts, indices=None):
         ts = np.take(ts, indices, axis=1)
     # move time axis (0) to the end
     ts = np.moveaxis(ts, 0, -1)
-    if np.isnan(ts).any() or np.isinf(ts).any():
-        return None
     if ts.shape[-1] == 0:
         return None
     return ts
 
 
-def _safe(fn):
-    """Wrap fn(c, ts) -> scalar so failures yield NaN instead of raising."""
+def _sanitize_series(d):
+    """Isolate nonfinite series along the trailing axis.
+
+    Returns ``(d_clean, bad_mask)`` where ``bad_mask`` is ``None`` when every
+    series is finite, or a boolean array of shape ``d.shape[:-1]`` marking
+    series containing at least one ``NaN`` or ``Inf`` (replaced with ``0.0``
+    in ``d_clean`` so vectorized reducers run cleanly without corrupting
+    finite siblings).
+    """
+    bad = ~np.all(np.isfinite(d), axis=-1)
+    if not np.any(bad):
+        return d, None
+    return np.where(bad[..., None], 0.0, d), bad
+
+
+def _mask_nonfinite(res, bad, component_axis=None):
+    """Write ``np.nan`` into output entries corresponding to nonfinite series."""
+    out = np.asarray(res, dtype=np.float64)
+    if bad is None:
+        return out
+    out = out.copy()
+    if component_axis is None:
+        out[bad] = np.nan
+    elif component_axis == 0:
+        out[:, bad] = np.nan
+    elif component_axis == -1:
+        out[bad, :] = np.nan
+    else:
+        raise ValueError(f"Unsupported component_axis {component_axis!r}")
+    return out
+
+
+def _safe(fn=None, *, component_axis=None):
+    """Wrap fn(c, **kw) so empty inputs yield NaN and nonfinite series are
+    isolated per series without tainting finite siblings."""
     import functools
 
-    @functools.wraps(fn)
-    def _wrapped(ts, indices=None, **kw):
-        d = _as_timeremoved(ts, indices)
-        if d is None:
-            return np.nan
-        return fn(d, **kw)
-    return _wrapped
+    def _decorator(func):
+        @functools.wraps(func)
+        def _wrapped(ts, indices=None, **kw):
+            d = _as_timeremoved(ts, indices)
+            if d is None:
+                return np.nan
+            d_clean, bad = _sanitize_series(d)
+            return _mask_nonfinite(
+                func(d_clean, **kw), bad, component_axis=component_axis
+            )
+        return _wrapped
+
+    if fn is None:
+        return _decorator
+    return _decorator(fn)
 
 
 def _apply(fn, ts, indices=None):
@@ -91,7 +130,8 @@ def _apply(fn, ts, indices=None):
     d = _as_timeremoved(ts, indices)
     if d is None:
         return np.array(np.nan)
-    return np.asarray(fn(d, axis=-1), dtype=np.float64)
+    d_clean, bad = _sanitize_series(d)
+    return _mask_nonfinite(fn(d_clean, axis=-1), bad)
 
 
 # ------------------------------------------------------------------ #
@@ -186,7 +226,7 @@ def calc_centroid(c):
     return np.nansum(idx * c, axis=-1) / np.where(s == 0, 1, s)
 
 
-@_safe
+@_safe(component_axis=0)
 def calc_moments(c, order=4):
     """Central moments up to *order* (stacked on a new leading axis)."""
     mom = c.mean(axis=-1, keepdims=True)
@@ -236,7 +276,11 @@ def _entropy_of_bins(idxs):
 # ------------------------------------------------------------------ #
 def _spec(c, fs):
     from scipy import signal
-    freqs, psd = signal.welch(c, fs=fs, nperseg=min(256, c.shape[-1]), detrend=False)
+    c_clean, bad = _sanitize_series(c)
+    freqs, psd = signal.welch(c_clean, fs=fs, nperseg=min(256, c.shape[-1]), detrend=False)
+    if bad is not None:
+        psd = np.array(psd, dtype=np.float64, copy=True)
+        psd[bad, :] = np.nan
     return freqs, psd  # psd: (leading..., n_freq)
 
 
@@ -260,26 +304,33 @@ def _psd_raw_from_spec(freqs, psd):
 
 def _spectrum_stats_from_spec(freqs, psd):
     # weighted mean frequency, dominant freq, total power
-    total = np.nansum(psd, axis=-1)
-    fmean = np.nansum(freqs * psd, axis=-1) / np.where(total == 0, 1, total)
-    fpeak = freqs[np.argmax(psd, axis=-1)]
-    return np.stack([fmean, fpeak.astype(np.float64), total], axis=0)
+    psd_clean, bad = _sanitize_series(psd)
+    total = np.nansum(psd_clean, axis=-1)
+    fmean = np.nansum(freqs * psd_clean, axis=-1) / np.where(total == 0, 1, total)
+    fpeak = freqs[np.argmax(psd_clean, axis=-1)]
+    res = np.stack([fmean, fpeak.astype(np.float64), total], axis=0)
+    return _mask_nonfinite(res, bad, component_axis=0)
 
 
 def _spectrum_auc_from_spec(freqs, psd, lo=None, hi=None):
+    psd_clean, bad = _sanitize_series(psd)
     if lo is not None and hi is not None:
         m = (freqs >= lo) & (freqs <= hi)
-        return np.nansum(psd[..., m], axis=-1)
-    return np.nansum(psd, axis=-1)
+        res = np.nansum(psd_clean[..., m], axis=-1)
+    else:
+        res = np.nansum(psd_clean, axis=-1)
+    return _mask_nonfinite(res, bad)
 
 
 def _spectrum_moments_from_spec(freqs, psd, order=4):
-    total = np.nansum(psd, axis=-1, keepdims=True)
+    psd_clean, bad = _sanitize_series(psd)
+    total = np.nansum(psd_clean, axis=-1, keepdims=True)
     denom = np.where(total == 0, 1.0, total)
     moments = [total[..., 0]]
     for k in range(1, int(order) + 1):
-        moments.append(np.nansum((freqs ** k) * psd, axis=-1) / denom[..., 0])
-    return np.stack(moments, axis=0)
+        moments.append(np.nansum((freqs ** k) * psd_clean, axis=-1) / denom[..., 0])
+    res = np.stack(moments, axis=0)
+    return _mask_nonfinite(res, bad, component_axis=0)
 
 
 def psd_raw(ts, fs=1.0, indices=None):
@@ -448,8 +499,6 @@ def _try_compute_features_cpp(ts, feat_list, params):
 
     dtype = np.float32 if arr.dtype == np.float32 else np.float64
     flat = np.ascontiguousarray(moved, dtype=dtype).reshape(n_series, n_time)
-    if not np.isfinite(flat).all():
-        return None
 
     fs = float(params.get("fs", 1.0))
     lo = params.get("lo", None)

@@ -23,11 +23,11 @@
 # ## What you'll learn
 # - Build a two-subnetwork hybrid model (JansenRit cortex + JansenRit thalamus)
 # - Sweep coupling parameters with named keys (`"coupling_scale"`)
-# - Benchmark CPU sequential vs multi-core CPU (Numba prange) sweeps
-# - Verify that multi-core results are **bit-exact** with sequential
+# - Benchmark sequential vs multi-threaded C++ SIMD sweeps
+# - Verify that multi-threaded results are **bit-exact** with sequential
 # - Visualize the coupling effect on both subnets
 #
-# **Prerequisites:** TVB Hybrid + Numba backends installed.
+# **Prerequisites:** TVB Hybrid + compiled C++ (`cpp_hybrid`) backend installed.
 
 # %% [markdown]
 # ## 1. Imports and data loading
@@ -48,7 +48,7 @@ from tvb.simulator.hybrid.coupling import Linear
 from tvb.simulator.hybrid.network import NetworkSet
 from tvb.simulator.integrators import HeunDeterministic
 from tvb.simulator.models.jansen_rit import JansenRit
-from tvb.simulator.backend.nb_hybrid import NbHybridBackend
+from tvb.simulator.backend.cpp_hybrid.backend import CppHybridBackend
 
 DT = 0.1           # integration time step [ms]
 NSTEP = 5000        # simulation length per sweep point [steps]
@@ -142,7 +142,7 @@ print(f"Inter-projection: {c2t.source.name} → {c2t.target.name}, "
       f"{c2t.weights.shape[0]}×{c2t.weights.shape[1]}")
 
 # %% [markdown]
-# ## 3. Coupling strength parameter sweep (CPU)
+# ## 3. Coupling strength parameter sweep (C++)
 #
 # We sweep the inter-projection coupling parameter `a` over 20 values
 # from 0.002 to 0.1.  Each value runs an independent simulation of 500 ms
@@ -156,7 +156,7 @@ print(f"Inter-projection: {c2t.source.name} → {c2t.target.name}, "
 # `Linear` coupling on the `cortex_to_thalamus` inter-projection.
 
 # %%
-backend = NbHybridBackend()
+backend = CppHybridBackend()
 sweep_vals = np.linspace(0.002, 0.1, 20).astype(np.float32)
 
 t0 = time.perf_counter()
@@ -164,12 +164,12 @@ result = backend.sweep(
     ns,
     params={"coupling_scale": sweep_vals},
     nstep=NSTEP,
-    backend="cpu",
+    backend="cpp",
     n_workers=1,
 )
 elapsed = time.perf_counter() - t0
 
-print(f"CPU sequential: {elapsed:.1f}s "
+print(f"C++ sequential: {elapsed:.2f}s "
       f"({len(sweep_vals)} sweeps × {NSTEP} steps)")
 print(f"Backend: {result.backend}")
 print(f"Subnets: {list(result.tavg.keys())}")
@@ -237,28 +237,24 @@ plt.tight_layout()
 plt.show()
 
 # %% [markdown]
-# ## 6. Multi-core CPU sweep: `cpu-seq` vs `cpu-prange`
+# ## 6. Multi-core C++ SIMD sweep: sequential vs multi-threaded
 #
 # The `sweep()` API supports multi-core parallelism via the `n_workers`
-# argument.  When `n_workers > 1` (for coupling-parameter sweeps), the backend
-# compiles a `@nb.njit(parallel=True)` kernel (`cpu-prange`) that wraps the
-# `network_chunk` time-stepper inside `nb.prange(n_sweeps)`.  Each OpenMP
-# thread gets its own slice of the per-sweep arrays, so there is no shared
-# mutable state and no race conditions.
+# argument.  Each SIMD lane batch executes inside prebuilt C++ kernels with
+# the Python GIL released, so each worker thread operates on its own slice of
+# the per-sweep arrays with no shared mutable state and no race conditions.
 #
-# By contrast, `n_workers=1` (`cpu-seq`) runs a Python loop that invokes the
-# compiled single-simulation kernel once per sweep point (with Python-side
-# parameter updates between calls).  Comparing `cpu-seq` against `cpu-prange`
-# therefore reflects both (a) eliminating per-sweep Python call overhead and
-# (b) multi-core OpenMP parallelism across sweeps.
+# By contrast, `n_workers=1` executes the SIMD lane batches sequentially on a
+# single thread.  Comparing `n_workers=1` against `n_workers=4` isolates the
+# multi-threaded C++ scaling across sweeps.
 #
-# **Key property:** `cpu-prange` is **bit-exact** with `cpu-seq` — every
-# sweep point produces identical floating-point output because the parallel
-# loop has no inter-thread dependencies.
+# **Key property:** multi-threaded execution (`n_workers=4`) is **bit-exact**
+# with sequential execution (`n_workers=1`) — every sweep point produces
+# identical floating-point output because there are no inter-thread
+# dependencies.
 #
-# We benchmark with 100 sweep points × 500 steps, after a warmup to trigger
-# Numba JIT compilation.  Throughput is in **kiter/s** (thousand integration
-# steps per second, summed across sweeps).
+# We benchmark with 100 sweep points × 500 steps.  Throughput is in
+# **kiter/s** (thousand integration steps per second, summed across sweeps).
 
 # %%
 N_SWEEP = 100
@@ -266,55 +262,53 @@ BENCH_NSTEP = 500
 
 bench_vals = np.linspace(0.01, 0.05, N_SWEEP).astype(np.float32)
 
-# --- Warmup (compile the Numba kernels — one-time cost) ---
+# --- Warmup ---
 backend.sweep(ns, params={"coupling_scale": np.linspace(0.001, 0.01, 3).astype(np.float32)},
-              nstep=10, backend="cpu", n_workers=1)
+              nstep=10, backend="cpp", n_workers=1)
 backend.sweep(ns, params={"coupling_scale": np.linspace(0.001, 0.01, 3).astype(np.float32)},
-              nstep=10, backend="cpu", n_workers=4)
-print("Warmup done (Numba JIT compiled)")
+              nstep=10, backend="cpp", n_workers=4)
+print("Warmup done")
 
 # --- JR+JR two-subnet benchmark ---
 print(f"\nJR+JR two-subnet (68+8=76 nodes), "
       f"{N_SWEEP} sweeps × {BENCH_NSTEP} steps:")
 
-# cpu-seq (n_workers=1) — calls compiled single-sim kernel once per sweep point
-print("\n  [A] cpu-seq (n_workers=1) — 100 Python calls to compiled kernel")
+# C++ sequential (n_workers=1)
+print("\n  [A] C++ sequential (n_workers=1)")
 t0 = time.perf_counter()
 backend.sweep(ns, params={"coupling_scale": bench_vals},
-              nstep=BENCH_NSTEP, backend="cpu", n_workers=1)
+              nstep=BENCH_NSTEP, backend="cpp", n_workers=1)
 t_loop = time.perf_counter() - t0
 kis_loop = N_SWEEP * BENCH_NSTEP / t_loop / 1000
 print(f"      {t_loop:.2f}s → {kis_loop:.1f} kiter/s")
 
-# cpu-prange (n_workers=4) — single compiled call with internal prange loop
-print("\n  [B] cpu-prange (n_workers=4) — 1 compiled call, multi-threaded")
+# C++ multi-threaded (n_workers=4)
+print("\n  [B] C++ multi-threaded (n_workers=4)")
 t0 = time.perf_counter()
 result_par = backend.sweep(ns, params={"coupling_scale": bench_vals},
-              nstep=BENCH_NSTEP, backend="cpu", n_workers=4)
+              nstep=BENCH_NSTEP, backend="cpp", n_workers=4)
 t_p4 = time.perf_counter() - t0
 kis_p4 = N_SWEEP * BENCH_NSTEP / t_p4 / 1000
 print(f"      {t_p4:.2f}s → {kis_p4:.1f} kiter/s")
 
-print(f"\n  Speedup (cpu-prange / cpu-seq): {kis_p4/kis_loop:.1f}×")
-print("  (Reflects eliminating per-sweep Python call overhead plus parallel execution.)")
+print(f"\n  Speedup (4 threads / 1 thread): {kis_p4/kis_loop:.1f}×")
 
 # %% [markdown]
-# ## 7. Correctness: prange is bit-exact with sequential
+# ## 7. Correctness: multi-threaded is bit-exact with sequential
 #
-# Because each thread in the prange loop operates on its own slice of
-# the per-sweep arrays (state, tavg, coupling scratch, etc.), there is
-# no shared mutable state and no floating-point reordering.
-# The parallel loop is purely an embarrassingly-parallel map —
-# identical to running each sweep point one at a time.
+# Because each worker thread operates on its own slice of the per-sweep arrays
+# (state, tavg, coupling scratch, etc.), there is no shared mutable state and
+# no floating-point reordering.  The parallel sweep is purely an
+# embarrassingly-parallel map — identical to running each batch sequentially.
 #
 # We verify this by comparing the output arrays element-by-element:
 
 # %%
-# Re-run with the same sweep values, both backends
+# Re-run with the same sweep values, 1 vs 4 workers
 result_seq = backend.sweep(ns, params={"coupling_scale": sweep_vals},
-                            nstep=NSTEP, backend="cpu", n_workers=1)
+                            nstep=NSTEP, backend="cpp", n_workers=1)
 result_par = backend.sweep(ns, params={"coupling_scale": sweep_vals},
-                            nstep=NSTEP, backend="cpu", n_workers=4)
+                            nstep=NSTEP, backend="cpp", n_workers=4)
 
 all_exact = True
 for name in result_seq.tavg:
@@ -323,40 +317,22 @@ for name in result_seq.tavg:
     all_exact = all_exact and match
     print(f"  {name}: max diff = {diff:.2e}, bit-exact = {match}")
 
-assert all_exact, "Expected bit-exact match between cpu-seq and cpu-prange!"
-print(f"\n✓ Both backends produce bit-exact identical results: {all_exact}")
+assert all_exact, "Expected bit-exact match between n_workers=1 and n_workers=4!"
+print(f"\n✓ Both runs produce bit-exact identical results: {all_exact}")
 
 # %% [markdown]
 # ## 8. Summary
 #
-# ### `cpu-seq` vs `cpu-prange` behavior (100 sweeps × 500 steps, 76 nodes, after JIT warmup)
-#
-# On our Slurm `c4` benchmark node (`100` sweeps × `500` steps = `50,000`
-# integration steps total):
-#
-# | Mode | Nodes | Backend label | Measured time | Throughput | Notes |
-# |------|-------|---------------|---------------|------------|-------|
-# | JR+JR | 76 | `cpu-seq` (`n_workers=1`) | ~17.4 s | ~2.9 kiter/s | 100 Python calls to single-sim kernel |
-# | JR+JR | 76 | `cpu-prange` (`n_workers=4`) | ~0.8–0.9 s | ~56–62 kiter/s | Single compiled call with `nb.prange` |
-#
-# **Why `cpu-prange` outperforms `cpu-seq`:** in `cpu-seq`, Python calls the
-# single-simulation kernel once per sweep point (`100×`), incurring per-call
-# array setup and dispatch overhead on every point.  In `cpu-prange`, the
-# entire sweep runs inside a single `@nb.njit(parallel=True)` call using
-# `nb.prange`, eliminating that Python loop overhead while also parallelizing
-# across threads.  For long runs per sweep point (like the `20 × 5000` run in
-# Section 3) where Python call overhead is small relative to integration work,
-# `cpu-seq` and `cpu-prange` spend most of their time inside Numba integration.
-#
 # ### Key takeaways
 #
-# 1. **`cpu-prange` sweeps are bit-exact** — every sweep point produces
-#    identical floating-point output (`np.array_equal`) compared to `cpu-seq`.
-# 2. **Combined overhead + threading gain** — `cpu-prange` replaces `N`
-#    Python kernel launches with one compiled parallel loop.
-# 3. **No fork-safety issues** — `cpu-prange` uses OpenMP threads within a
-#    single process, avoiding `multiprocessing` fork overhead.
-# 4. **Unified API** — `sweep(backend="cpu", n_workers=4)` compiles and caches
-#    the `cpu-prange` kernel on first call; subsequent calls reuse the cache.
-# 5. **GPU also available** — pass `backend="cuda"` to dispatch to a
-#    CUDA kernel (requires NVIDIA GPU).
+# 1. **Multi-threaded C++ sweeps are bit-exact** — every sweep point produces
+#    identical floating-point output (`np.array_equal`) regardless of `n_workers`.
+# 2. **SIMD + multi-threading** — `CppHybridBackend.sweep()` packs multiple
+#    sweep points into SIMD lanes and dispatches lane batches across C++ worker
+#    threads with the GIL released.
+# 3. **No JIT warmup or fork-safety issues** — stock model kernels are compiled
+#    into the `_cpp_hybrid` extension at build time and run on in-process worker
+#    threads without `multiprocessing` fork overhead.
+# 4. **Unified API** — `sweep(params=..., backend="cpp", n_workers=4)` uses the
+#    same `SweepResult` container and named parameter keys across models and
+#    monitors.

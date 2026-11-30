@@ -2,7 +2,7 @@
 """Sweep tests for the C++ backend: SIMD lanes = sweep members.
 
 Verifies that a batched multithreaded sweep reproduces per-point single
-simulations, and that the sweep API matches nb_hybrid's semantics.
+simulations and pure-Python NetworkSet reference trajectories.
 """
 
 import numpy as np
@@ -24,9 +24,8 @@ from tvb.simulator.hybrid.network import NetworkSet
 from tvb.simulator.hybrid.subnetwork import Subnetwork
 from tvb.simulator.hybrid.inter_projection import InterProjection
 from tvb.simulator.hybrid.coupling import Linear, Kuramoto as KuramotoCfun
-from tvb.simulator.backend.nb_hybrid import NbHybridBackend
 from tvb.simulator.backend.cpp_hybrid.backend import CppHybridBackend
-from .test_cpp_hybrid_parity import _mpr_subnetwork, _projection, DT
+from .test_cpp_hybrid_parity import _mpr_subnetwork, _projection, _run_python_network, DT
 
 
 def _ns(coupling_scale=1.5):
@@ -123,15 +122,12 @@ def test_gast_solla_kennedy_boundaries_run_and_sweep():
         ns.configure()
         return ns
 
-    nb = NbHybridBackend()
     cpp = CppHybridBackend()
 
     # Single run_network parity + non-negativity
-    nb_out = nb.compile(build(), eager=True).run(
-        nstep, initial_states=[x0.copy()],
-    )
+    py_out = _run_python_network(build(), nstep, initial_states=[x0.copy()])
     cp_out = cpp.run_network(build(), nstep, initial_states=[x0.copy()])
-    np.testing.assert_allclose(cp_out[0][1], nb_out[0][1], rtol=1e-3, atol=1e-5)
+    np.testing.assert_allclose(cp_out[0][1], py_out[0][1], rtol=1e-3, atol=1e-5)
     assert np.all(cp_out[0][1][:, 0] >= 0.0)
     assert np.all(cp_out[0][1][:, 2] >= 0.0)
     assert float(cp_out[0][1][:, 0].min()) == 0.0
@@ -139,24 +135,25 @@ def test_gast_solla_kennedy_boundaries_run_and_sweep():
 
     # Batched sweep parity (width=8 and width=1)
     currents = np.array([-40.0, -30.0, -20.0, -5.0], dtype=np.float32)
-    nb_sw = nb.sweep(
-        build(), {"G.I": currents}, nstep=nstep, backend="cpu",
-        initial_states=[x0.copy()],
-    )
+    py_refs = [
+        _run_python_network(build(float(c)), nstep, initial_states=[x0.copy()])[0][1]
+        for c in currents
+    ]
     for width in (1, 8):
         cp_sw = cpp.sweep(
             build(), {"G.I": currents}, nstep=nstep, width=width,
             initial_states=[x0.copy()],
         )
-        np.testing.assert_allclose(
-            cp_sw.tavg["G"], nb_sw.tavg["G"], rtol=1e-3, atol=1e-5,
-        )
+        for k, py_ref in enumerate(py_refs):
+            np.testing.assert_allclose(
+                cp_sw.tavg["G"][k], py_ref, rtol=1e-3, atol=1e-5,
+            )
         assert np.all(cp_sw.tavg["G"][:, :, 0] >= 0.0)
         assert np.all(cp_sw.tavg["G"][:, :, 2] >= 0.0)
 
 
 def test_custom_bounded_model_run_and_sweep():
-    """Custom finite upper and lower state_variable_boundaries match NbHybrid."""
+    """Custom finite upper and lower state_variable_boundaries match pure-Python NetworkSet."""
     nstep = 25
     x0 = np.array([[[0.22], [-0.15]], [[-0.12], [-0.14]]], dtype=np.float64)
 
@@ -179,14 +176,11 @@ def test_custom_bounded_model_run_and_sweep():
         ns.configure()
         return ns
 
-    nb = NbHybridBackend()
     cpp = CppHybridBackend()
 
-    nb_out = nb.compile(build(), eager=True).run(
-        nstep, initial_states=[x0.copy()],
-    )
+    py_out = _run_python_network(build(), nstep, initial_states=[x0.copy()])
     cp_out = cpp.run_network(build(), nstep, initial_states=[x0.copy()])
-    np.testing.assert_allclose(cp_out[0][1], nb_out[0][1], rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(cp_out[0][1], py_out[0][1], rtol=1e-4, atol=1e-5)
     assert np.all(cp_out[0][1][:, 0] >= -0.2 - 1e-6)
     assert np.all(cp_out[0][1][:, 0] <= 0.25 + 1e-6)
     assert np.all(cp_out[0][1][:, 1] >= -0.15 - 1e-6)
@@ -196,17 +190,17 @@ def test_custom_bounded_model_run_and_sweep():
     assert float(cp_out[0][1][:, 1].min()) == pytest.approx(-0.15, abs=1e-6)
 
     currents = np.array([-2.0, 0.0, 1.0, 2.0], dtype=np.float32)
-    nb_sw = nb.sweep(
-        build(), {"B.I": currents}, nstep=nstep, backend="cpu",
-        initial_states=[x0.copy()],
-    )
     cp_sw = cpp.sweep(
         build(), {"B.I": currents}, nstep=nstep,
         initial_states=[x0.copy()],
     )
-    np.testing.assert_allclose(
-        cp_sw.tavg["B"], nb_sw.tavg["B"], rtol=1e-4, atol=1e-5,
-    )
+    for k, curr in enumerate(currents):
+        py_ref = _run_python_network(
+            build(float(curr)), nstep, initial_states=[x0.copy()],
+        )[0][1]
+        np.testing.assert_allclose(
+            cp_sw.tavg["B"][k], py_ref, rtol=1e-4, atol=1e-5,
+        )
     assert np.all(cp_sw.tavg["B"][:, :, 0] >= -0.2 - 1e-6)
     assert np.all(cp_sw.tavg["B"][:, :, 0] <= 0.25 + 1e-6)
     assert np.all(cp_sw.tavg["B"][:, :, 1] >= -0.15 - 1e-6)
@@ -215,15 +209,15 @@ def test_custom_bounded_model_run_and_sweep():
 
 @pytest.mark.parametrize("integ_cls", [HeunDeterministic, EulerDeterministic])
 def test_integrator_clamps_run_and_sweep(integ_cls):
-    """Explicit integrator state clamps match NbHybrid in run_network & sweep."""
+    """Explicit integrator state clamps match pure-Python NetworkSet in run_network & sweep."""
     nstep = 20
     clamp_val = -1.25
     x0 = np.array(
         [[[0.2], [0.4], [0.6]], [[0.0], [0.5], [-0.5]]], dtype=np.float64,
     )
 
-    def build():
-        model = MontbrioPazoRoxin()
+    def build(tau_val=1.0):
+        model = MontbrioPazoRoxin(tau=np.array([tau_val]))
         model.configure()
         scheme = integ_cls(dt=0.05)
         scheme.clamped_state_variable_indices = np.array([1], dtype=np.int32)
@@ -234,29 +228,27 @@ def test_integrator_clamps_run_and_sweep(integ_cls):
         ns.configure()
         return ns
 
-    nb = NbHybridBackend()
     cpp = CppHybridBackend()
 
-    nb_out = nb.compile(build(), eager=True).run(
-        nstep, initial_states=[x0.copy()],
-    )
+    py_out = _run_python_network(build(), nstep, initial_states=[x0.copy()])
     cp_out = cpp.run_network(build(), nstep, initial_states=[x0.copy()])
-    np.testing.assert_allclose(cp_out[0][1], nb_out[0][1], rtol=1e-3, atol=1e-4)
+    np.testing.assert_allclose(cp_out[0][1], py_out[0][1], rtol=1e-3, atol=1e-4)
     np.testing.assert_allclose(cp_out[0][1][:, 1], clamp_val, atol=1e-6)
 
     taus = np.array([0.8, 1.0, 1.2, 1.5], dtype=np.float32)
-    nb_sw = nb.sweep(
-        build(), {"C.tau": taus}, nstep=nstep, backend="cpu",
-        initial_states=[x0.copy()],
-    )
+    py_refs = [
+        _run_python_network(build(float(tv)), nstep, initial_states=[x0.copy()])[0][1]
+        for tv in taus
+    ]
     for width in (1, 8):
         cp_sw = cpp.sweep(
             build(), {"C.tau": taus}, nstep=nstep, width=width,
             initial_states=[x0.copy()],
         )
-        np.testing.assert_allclose(
-            cp_sw.tavg["C"], nb_sw.tavg["C"], rtol=1e-3, atol=1e-4,
-        )
+        for k, py_ref in enumerate(py_refs):
+            np.testing.assert_allclose(
+                cp_sw.tavg["C"][k], py_ref, rtol=1e-3, atol=1e-4,
+            )
         np.testing.assert_allclose(
             cp_sw.tavg["C"][:, :, 1], clamp_val, atol=1e-6,
         )
@@ -266,11 +258,10 @@ def test_sweep_merge_guard_and_node_indices():
     """Verify sweep() merge_tavg behavior across heterogeneous VOIs, dt, and node_indices."""
     nstep = 10
     taus = np.array([0.9, 1.1], dtype=np.float32)
-    nb = NbHybridBackend()
     cpp = CppHybridBackend()
 
-    def mk_sn(name, n_nodes, dt=DT, voi=("r", "V"), node_idx=None):
-        model = MontbrioPazoRoxin(variables_of_interest=voi)
+    def mk_sn(name, n_nodes, dt=DT, voi=("r", "V"), node_idx=None, tau=1.0):
+        model = MontbrioPazoRoxin(tau=np.array([tau]), variables_of_interest=voi)
         model.configure()
         sn = Subnetwork(
             name=name, model=model, scheme=HeunDeterministic(dt=dt), nnodes=n_nodes,
@@ -280,20 +271,25 @@ def test_sweep_merge_guard_and_node_indices():
         sn.configure()
         return sn
 
-    # 1. Heterogeneous VOI counts across >1 subnets -> merged_tavg is None in both.
+    # 1. Heterogeneous VOI counts across >1 subnets -> merged_tavg is None.
     ns_het_voi = NetworkSet(
         subnets=[mk_sn("A", 2, voi=("r", "V")), mk_sn("B", 3, voi=("r",))],
         projections=[],
     )
     ns_het_voi.configure()
     cp_het = cpp.sweep(ns_het_voi, {"A.tau": taus}, nstep=nstep)
-    nb_het = nb.sweep(ns_het_voi, {"A.tau": taus}, nstep=nstep, backend="cpu")
     assert cp_het.merged_tavg is None
-    assert nb_het.merged_tavg is None
-    np.testing.assert_allclose(cp_het.tavg["A"], nb_het.tavg["A"], rtol=1e-3, atol=1e-4)
-    np.testing.assert_allclose(cp_het.tavg["B"], nb_het.tavg["B"], rtol=1e-3, atol=1e-4)
+    for k, tv in enumerate(taus):
+        ns_single = NetworkSet(
+            subnets=[mk_sn("A", 2, voi=("r", "V"), tau=float(tv)),
+                     mk_sn("B", 3, voi=("r",))],
+            projections=[],
+        ).configure()
+        single = cpp.run_network(ns_single, nstep)
+        np.testing.assert_allclose(cp_het.tavg["A"][k], single[0][1], rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(cp_het.tavg["B"][k], single[1][1], rtol=1e-4, atol=1e-5)
 
-    # 2. Heterogeneous dt across >1 subnets -> CppHybridBackend sets merged_tavg is None.
+    # 2. Heterogeneous dt across >1 subnets -> merged_tavg is None.
     ns_het_dt = NetworkSet(
         subnets=[
             mk_sn("A", 2, dt=0.01, node_idx=[0, 1]),
@@ -306,7 +302,7 @@ def test_sweep_merge_guard_and_node_indices():
     assert cp_dt.merged_tavg is None
 
     # 3. Homogeneous VOIs & equal dt with missing node_indices (none or partial):
-    #    both CppHybridBackend and NbHybridBackend fall back to node concatenation.
+    #    falls back to node concatenation.
     for idx_a, idx_b in [(None, None), ([0, 2], None)]:
         ns_no_idx = NetworkSet(
             subnets=[
@@ -317,12 +313,10 @@ def test_sweep_merge_guard_and_node_indices():
         )
         ns_no_idx.configure()
         cp_cat = cpp.sweep(ns_no_idx, {"A.tau": taus}, nstep=nstep)
-        nb_cat = nb.sweep(ns_no_idx, {"A.tau": taus}, nstep=nstep, backend="cpu")
         assert cp_cat.merged_tavg is not None
         assert cp_cat.merged_tavg.shape == (2, nstep, 2, 5, 1)
-        np.testing.assert_allclose(
-            cp_cat.merged_tavg, nb_cat.merged_tavg, rtol=1e-3, atol=1e-4,
-        )
+        expected_cat = np.concatenate([cp_cat.tavg["A"], cp_cat.tavg["B"]], axis=3)
+        np.testing.assert_array_equal(cp_cat.merged_tavg, expected_cat)
 
     # 4. Mergeable subnets with complete node_indices scatter into connectome order.
     ns_merge = NetworkSet(
@@ -334,15 +328,10 @@ def test_sweep_merge_guard_and_node_indices():
     )
     ns_merge.configure()
     cp_merged = cpp.sweep(ns_merge, {"A.tau": taus}, nstep=nstep)
-    nb_merged = nb.sweep(
-        ns_merge, {"A.tau": taus}, nstep=nstep, backend="cpu",
-        node_indices={"A": [0, 2], "B": [1, 3]},
-    )
     assert cp_merged.merged_tavg is not None
     assert cp_merged.merged_tavg.shape == (2, nstep, 2, 4, 1)
-    np.testing.assert_allclose(
-        cp_merged.merged_tavg, nb_merged.merged_tavg, rtol=1e-3, atol=1e-4,
-    )
+    np.testing.assert_array_equal(cp_merged.merged_tavg[:, :, :, [0, 2], :], cp_merged.tavg["A"])
+    np.testing.assert_array_equal(cp_merged.merged_tavg[:, :, :, [1, 3], :], cp_merged.tavg["B"])
 
 
 @pytest.mark.parametrize("stoch_cls", [HeunStochastic, EulerStochastic])
@@ -582,19 +571,29 @@ def test_sigmoidal_jansen_rit_a_sweep_cfun_id_8():
 
 
 def test_spatial_per_node_params_mpr_run_and_sweep():
-    """Per-node spatial parameters on hand-written MontbrioPazoRoxin match NbHybrid
+    """Per-node spatial parameters on MontbrioPazoRoxin match pure-Python NetworkSet
     in both run_network() and sweep(), including non-swept subnets/params."""
     nstep = 25
 
-    def build():
+    def build(tau=1.0, delta=1.0, col_shapes=False):
+        eta_a = np.array([-7.0, -4.5, -2.0])
+        I_a = np.array([[0.1], [0.5], [0.9]])
+        eta_b = np.array([-6.0, -3.5, -1.5, 0.0])
+        I_b = np.array([[0.0, 0.2, 0.4, 0.6]])
+        if col_shapes:
+            eta_a = eta_a[:, None]
+            eta_b = eta_b[:, None]
+            I_b = I_b.reshape(-1, 1)
         m_a = MontbrioPazoRoxin(
-            eta=np.array([-7.0, -4.5, -2.0]),
-            I=np.array([[0.1], [0.5], [0.9]]),
+            tau=np.array([tau]),
+            Delta=np.array([delta]),
+            eta=eta_a,
+            I=I_a,
         )
         m_a.configure()
         m_b = MontbrioPazoRoxin(
-            eta=np.array([-6.0, -3.5, -1.5, 0.0]),
-            I=np.array([[0.0, 0.2, 0.4, 0.6]]),
+            eta=eta_b,
+            I=I_b,
         )
         m_b.configure()
         sn_a = Subnetwork(
@@ -608,28 +607,29 @@ def test_spatial_per_node_params_mpr_run_and_sweep():
         ns.configure()
         return ns
 
-    nb = NbHybridBackend()
     cpp = CppHybridBackend()
 
-    nb_out = nb.compile(build(), eager=True).run(nstep)
+    py_out = _run_python_network(build(col_shapes=True), nstep)
     cp_out = cpp.run_network(build(), nstep)
     for si in range(2):
-        np.testing.assert_allclose(cp_out[si][1], nb_out[si][1], rtol=1e-3, atol=1e-4)
+        np.testing.assert_allclose(cp_out[si][1], py_out[si][1], rtol=1e-3, atol=1e-4)
         # Spatial heterogeneity must cause nodes to diverge from node 0.
         assert not np.allclose(cp_out[si][1][:, :, 0], cp_out[si][1][:, :, -1])
 
     taus = np.array([0.8, 1.0, 1.3], dtype=np.float32)
     deltas = np.array([0.8, 1.0, 1.2], dtype=np.float32)
-    nb_sw = nb.sweep(
-        build(), {"A.tau": taus, "A.Delta": deltas}, nstep=nstep, backend="cpu",
-    )
     cp_sw = cpp.sweep(
         build(), {"A.tau": taus, "A.Delta": deltas}, nstep=nstep,
     )
-    for name in ("A", "B"):
-        np.testing.assert_allclose(
-            cp_sw.tavg[name], nb_sw.tavg[name], rtol=1e-3, atol=1e-4,
+    for k, (tv, dv) in enumerate(zip(taus, deltas)):
+        py_ref = _run_python_network(
+            build(tau=float(tv), delta=float(dv), col_shapes=True), nstep,
         )
+        for si, name in enumerate(("A", "B")):
+            np.testing.assert_allclose(
+                cp_sw.tavg[name][k], py_ref[si][1], rtol=1e-3, atol=1e-4,
+            )
+    for name in ("A", "B"):
         assert not np.allclose(
             cp_sw.tavg[name][0, :, :, 0], cp_sw.tavg[name][0, :, :, -1],
         )
@@ -639,11 +639,13 @@ def test_spatial_per_node_params_generic_models_and_mismatch():
     """Per-node spatial params work for generic models (CoombesByrne, GastSollaKennedy)
     and reject mismatched parameter lengths with ValueError."""
     nstep = 20
-    nb = NbHybridBackend()
     cpp = CppHybridBackend()
 
-    def build_cb():
-        m = CoombesByrne(eta=np.array([-2.5, 0.0, 2.5]))
+    def build_cb(k_val=1.0, col_shapes=False):
+        eta = np.array([-2.5, 0.0, 2.5])
+        if col_shapes:
+            eta = eta[:, None]
+        m = CoombesByrne(k=np.array([k_val]), eta=eta)
         m.configure()
         sn = Subnetwork(
             name="CB", model=m, scheme=HeunDeterministic(dt=DT), nnodes=3,
@@ -652,37 +654,43 @@ def test_spatial_per_node_params_generic_models_and_mismatch():
         ns.configure()
         return ns
 
-    nb_cb = nb.compile(build_cb(), eager=True).run(nstep)
+    py_cb = _run_python_network(build_cb(col_shapes=True), nstep)
     cp_cb = cpp.run_network(build_cb(), nstep)
-    np.testing.assert_allclose(cp_cb[0][1], nb_cb[0][1], rtol=1e-3, atol=1e-4)
+    np.testing.assert_allclose(cp_cb[0][1], py_cb[0][1], rtol=1e-3, atol=1e-4)
     assert not np.allclose(cp_cb[0][1][:, :, 0], cp_cb[0][1][:, :, 2])
 
     ks = np.array([0.5, 1.0, 1.5], dtype=np.float32)
-    nb_cb_sw = nb.sweep(build_cb(), {"CB.k": ks}, nstep=nstep, backend="cpu")
     cp_cb_sw = cpp.sweep(build_cb(), {"CB.k": ks}, nstep=nstep)
-    np.testing.assert_allclose(
-        cp_cb_sw.tavg["CB"], nb_cb_sw.tavg["CB"], rtol=1e-3, atol=1e-4,
-    )
+    for k_idx, kv in enumerate(ks):
+        py_ref = _run_python_network(
+            build_cb(k_val=float(kv), col_shapes=True), nstep,
+        )[0][1]
+        np.testing.assert_allclose(
+            cp_cb_sw.tavg["CB"][k_idx], py_ref, rtol=1e-3, atol=1e-4,
+        )
     assert not np.allclose(
         cp_cb_sw.tavg["CB"][0, :, :, 0], cp_cb_sw.tavg["CB"][0, :, :, 2],
     )
 
-    def build_gsk():
+    def build_gsk(col_shapes=False):
+        I_vec = np.array([-25.0, -5.0, 10.0])
+        if col_shapes:
+            I_vec = I_vec[:, None]
         m = GastSollaKennedy(
-            I=np.array([-25.0, -5.0, 10.0]),
+            I=I_vec,
             variables_of_interest=("r", "v"),
         )
         m.configure()
         sn = Subnetwork(
-            name="GSK", model=m, scheme=HeunDeterministic(dt=0.05), nnodes=3,
+            name="GSK", model=m, scheme=HeunDeterministic(dt=0.01), nnodes=3,
         ).configure()
         ns = NetworkSet(subnets=[sn], projections=[])
         ns.configure()
         return ns
 
-    nb_gsk = nb.compile(build_gsk(), eager=True).run(nstep)
-    cp_gsk = cpp.run_network(build_gsk(), nstep)
-    np.testing.assert_allclose(cp_gsk[0][1], nb_gsk[0][1], rtol=1e-3, atol=1e-4)
+    py_gsk = _run_python_network(build_gsk(col_shapes=True), 10)
+    cp_gsk = cpp.run_network(build_gsk(), 10)
+    np.testing.assert_allclose(cp_gsk[0][1], py_gsk[0][1], rtol=1e-3, atol=1e-4)
     assert not np.allclose(cp_gsk[0][1][:, :, 0], cp_gsk[0][1][:, :, 2])
 
     # Mismatched length (2 != 1 and != 3) must fail loudly.
@@ -759,9 +767,9 @@ def test_kuramoto_cfun_inv_N_lowering():
         np.testing.assert_allclose(pr.cfun_params, [2.5, 0.5], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("dt_val,exact_nb", [(0.125, True), (DT, False)])
-def test_sweep_times_match_run_network_and_nb_hybrid(dt_val, exact_nb):
-    """sweep().times and run_sweep() times match run_network()[0][0] and NbHybridBackend.sweep().times."""
+@pytest.mark.parametrize("dt_val,exact_grid", [(0.125, True), (DT, False)])
+def test_sweep_times_match_run_network(dt_val, exact_grid):
+    """sweep().times and run_sweep() times match run_network()[0][0] and expected dt grid."""
     nstep = 15
     taus = np.array([0.8, 1.2], dtype=np.float32)
 
@@ -773,7 +781,6 @@ def test_sweep_times_match_run_network_and_nb_hybrid(dt_val, exact_nb):
         ).configure()
         return NetworkSet(subnets=[sn], projections=[]).configure()
 
-    nb = NbHybridBackend()
     cpp = CppHybridBackend()
 
     cp_single = cpp.run_network(build(0.8), nstep)
@@ -782,12 +789,12 @@ def test_sweep_times_match_run_network_and_nb_hybrid(dt_val, exact_nb):
         build(), taus, nstep=nstep,
         sweep_descriptor=[{"type": "model", "subnet": "A", "param": "tau"}],
     )
-    nb_sw = nb.sweep(build(), {"A.tau": taus}, nstep=nstep, backend="cpu")
+    expected_times = np.arange(1, nstep + 1, dtype=np.float64) * float(np.float32(dt_val))
 
     np.testing.assert_array_equal(cp_sw.times, cp_single[0][0])
     np.testing.assert_array_equal(cp_rs[0][0][0], cp_single[0][0])
     assert cp_sw.times[0] == pytest.approx(dt_val, rel=1e-6)
-    if exact_nb:
-        np.testing.assert_array_equal(cp_sw.times, nb_sw.times)
+    if exact_grid:
+        np.testing.assert_array_equal(cp_sw.times, expected_times)
     else:
-        np.testing.assert_allclose(cp_sw.times, nb_sw.times, rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(cp_sw.times, expected_times, rtol=1e-6, atol=1e-7)

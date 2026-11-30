@@ -7,7 +7,7 @@
 # matrix & wheel policy"), so it cannot load on older interpreters.  On
 # < 3.12 the whole cpp_hybrid test surface is out of scope: ignore it at
 # collection instead of failing every module with a ModuleNotFoundError.
-# (The nb_hybrid reference backend is pure numba and collects everywhere.)
+# (Pure-Python reference paths collect everywhere.)
 
 import sys
 

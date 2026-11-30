@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Coupling-function parity tests: CppHybridBackend vs NbHybridBackend.
+"""Coupling-function parity tests: CppHybridBackend vs pure-Python NetworkSet.step.
 
-Covers every coupling function/variant nb_hybrid supports, including the
-SigmoidalJansenRit legacy form and the PreSigmoidal dynamic form (static and
-globalT dynamic threshold).
+Covers every coupling function/variant supported by the hybrid backend,
+including the SigmoidalJansenRit legacy form and the PreSigmoidal dynamic form
+(static and globalT dynamic threshold).
 """
 
 import numpy as np
@@ -19,8 +19,8 @@ from tvb.simulator.hybrid.coupling import (
     Linear, Scaling, Sigmoidal, SigmoidalJansenRit, Kuramoto as KuramotoCfun,
     Difference, HyperbolicTangent, PreSigmoidal,
 )
-from tvb.simulator.backend.nb_hybrid import NbHybridBackend
 from tvb.simulator.backend.cpp_hybrid.backend import CppHybridBackend
+from .test_cpp_hybrid_parity import _run_python_network
 
 DT = 0.01
 NSTEP = 40
@@ -53,6 +53,7 @@ def _projection(
     target_scales=None,
     seed=42,
     scale=1.5,
+    ensure_col0=False,
 ):
     n_src, n_tgt = src.nnodes, tgt.nnodes
     rng = np.random.RandomState(seed)
@@ -61,6 +62,13 @@ def _projection(
         for j in range(n_src):
             if i != j and rng.rand() < 0.5:
                 W[i, j] = rng.rand()
+    if ensure_col0:
+        # Ensure column 0 is nonzero in every row so InterProjection.configure()
+        # does not inject explicit 0.0-weight delay-0 padding entries into Python's
+        # edge mean for PreSigmoidal(globalT=True).
+        for i in range(n_tgt):
+            if W[i, 0] == 0.0:
+                W[i, 0] = 0.25 + 0.05 * i
     kwargs = dict(
         source=src, target=tgt,
         source_cvar=np.array(source_cvar, dtype=np.int_),
@@ -87,29 +95,30 @@ def _initial_states_pair():
 
 
 def _run_pair(cfun, source_cvar=(0,)):
-    """Build identical NetworkSets and run both backends; return outputs."""
+    """Build identical NetworkSets and run Python and C++; return outputs."""
+    col0 = bool(getattr(cfun, "globalT", False))
     A = _subnetwork("A", 3)
     B = _subnetwork("B", 4)
     ns = NetworkSet(subnets=[A, B],
-                    projections=[_projection(A, B, cfun, source_cvar)])
+                    projections=[_projection(A, B, cfun, source_cvar, ensure_col0=col0)])
     ns.configure()
-    nb_out = NbHybridBackend().compile(ns, eager=True).run(NSTEP)
+    py_out = _run_python_network(ns, NSTEP)
 
     A2 = _subnetwork("A", 3)
     B2 = _subnetwork("B", 4)
     ns2 = NetworkSet(subnets=[A2, B2],
-                     projections=[_projection(A2, B2, cfun, source_cvar)])
+                     projections=[_projection(A2, B2, cfun, source_cvar, ensure_col0=col0)])
     ns2.configure()
     cpp_out = CppHybridBackend().run_network(ns2, NSTEP)
-    return nb_out, cpp_out
+    return py_out, cpp_out
 
 
-def _assert_close(nb_out, cpp_out, check_ctavg=False):
-    assert len(cpp_out) == len(nb_out)
-    for (t_nb, d_nb, c_nb), (t_cp, d_cp, c_cp) in zip(nb_out, cpp_out):
-        np.testing.assert_allclose(d_cp, d_nb, rtol=1e-3, atol=1e-4)
+def _assert_close(ref_out, cpp_out, check_ctavg=False):
+    assert len(cpp_out) == len(ref_out)
+    for (t_ref, d_ref, c_ref), (t_cp, d_cp, c_cp) in zip(ref_out, cpp_out):
+        np.testing.assert_allclose(d_cp, d_ref, rtol=1e-3, atol=1e-4)
         if check_ctavg:
-            np.testing.assert_allclose(c_cp, c_nb, rtol=1e-3, atol=1e-4)
+            np.testing.assert_allclose(c_cp, c_ref, rtol=1e-3, atol=1e-4)
 
 
 @pytest.mark.parametrize("cfun,src_cvars", [
@@ -129,8 +138,8 @@ def _assert_close(nb_out, cpp_out, check_ctavg=False):
     (PreSigmoidal(dynamic=True, globalT=True), (0, 1)), # dynamic + global threshold
 ])
 def test_coupling_parity(cfun, src_cvars):
-    nb_out, cpp_out = _run_pair(cfun, src_cvars)
-    _assert_close(nb_out, cpp_out)
+    py_out, cpp_out = _run_pair(cfun, src_cvars)
+    _assert_close(py_out, cpp_out)
 
 
 @pytest.mark.parametrize("cr,cv", [(0.0, 0.85), (0.4, 0.85)])
@@ -149,15 +158,13 @@ def test_mpr_nonzero_cv_parity(cr, cv):
         ns.configure()
         return ns
 
-    ns_nb = build(cv)
-    nb_out = NbHybridBackend().compile(ns_nb, eager=True).run(
-        NSTEP, initial_states=[x.copy() for x in ics],
-    )
+    ns_py = build(cv)
+    py_out = _run_python_network(ns_py, NSTEP, initial_states=[x.copy() for x in ics])
     ns_cp = build(cv)
     cpp_out = CppHybridBackend().run_network(
         ns_cp, NSTEP, initial_states=[x.copy() for x in ics],
     )
-    _assert_close(nb_out, cpp_out, check_ctavg=True)
+    _assert_close(py_out, cpp_out, check_ctavg=True)
 
     # Non-zero cv must drive Coupling_Term_V and change B's trajectory vs cv=0.
     ns_zero = build(0.0)
@@ -189,7 +196,7 @@ def test_mpr_nonzero_cv_parity(cr, cv):
     ],
 )
 def test_multi_target_cvar_parity(source_cvar, target_cvar, target_scales, cfun):
-    """Multi-element target_cvar (1_to_many and n_to_n) matches NbHybridBackend."""
+    """Multi-element target_cvar (1_to_many and n_to_n) matches pure-Python NetworkSet."""
     ics = _initial_states_pair()
 
     def build():
@@ -205,13 +212,11 @@ def test_multi_target_cvar_parity(source_cvar, target_cvar, target_scales, cfun)
         ns.configure()
         return ns
 
-    nb_out = NbHybridBackend().compile(build(), eager=True).run(
-        NSTEP, initial_states=[x.copy() for x in ics],
-    )
+    py_out = _run_python_network(build(), NSTEP, initial_states=[x.copy() for x in ics])
     cpp_out = CppHybridBackend().run_network(
         build(), NSTEP, initial_states=[x.copy() for x in ics],
     )
-    _assert_close(nb_out, cpp_out, check_ctavg=True)
+    _assert_close(py_out, cpp_out, check_ctavg=True)
     # Both target coupling channels must be actively populated.
     ctavg_b = cpp_out[1][2]
     assert np.max(np.abs(ctavg_b[:, 0])) > 1e-3
@@ -241,22 +246,14 @@ def test_sweep_coupling_scale_updates_all_split_channels():
         build(), {"coupling_scale": scales}, nstep=NSTEP,
         initial_states=[x.copy() for x in ics],
     )
-    nb_res = NbHybridBackend().sweep(
-        build(), {"coupling_scale": scales}, nstep=NSTEP,
-        backend="cpu", n_workers=1,
-        initial_states=[x.copy() for x in ics],
-    )
 
-    np.testing.assert_allclose(
-        cpp_res.tavg["B"], nb_res.tavg["B"], rtol=1e-3, atol=1e-4,
-    )
-    np.testing.assert_allclose(
-        cpp_res.ctavg["B"], nb_res.ctavg["B"], rtol=1e-3, atol=1e-4,
-    )
-
-    # Every sweep point must match an explicit single-point run on both channels.
+    # Every sweep point must match both an explicit single C++ run and pure Python.
     for k, val in enumerate(scales):
         single = cpp_backend.run_network(
+            build(cfun_a=float(val)), NSTEP,
+            initial_states=[x.copy() for x in ics],
+        )
+        py_ref = _run_python_network(
             build(cfun_a=float(val)), NSTEP,
             initial_states=[x.copy() for x in ics],
         )
@@ -265,6 +262,12 @@ def test_sweep_coupling_scale_updates_all_split_channels():
         )
         np.testing.assert_allclose(
             cpp_res.ctavg["B"][k], single[1][2], rtol=1e-4, atol=1e-5,
+        )
+        np.testing.assert_allclose(
+            cpp_res.tavg["B"][k], py_ref[1][1], rtol=1e-3, atol=1e-4,
+        )
+        np.testing.assert_allclose(
+            cpp_res.ctavg["B"][k], py_ref[1][2], rtol=1e-3, atol=1e-4,
         )
 
     # Both channels must be zero at scale=0 and non-zero/distinct at scale=2.5.
@@ -281,7 +284,7 @@ def test_sweep_coupling_scale_updates_all_split_channels():
     ],
 )
 def test_mixed_per_subnet_integrators_parity(integ_a, integ_b):
-    """Mixed per-subnet integrators (Heun + Euler) match NbHybridBackend."""
+    """Mixed per-subnet integrators (Heun + Euler) match pure-Python NetworkSet."""
     ics = _initial_states_pair()
 
     def build(cls_a, cls_b):
@@ -295,13 +298,13 @@ def test_mixed_per_subnet_integrators_parity(integ_a, integ_b):
         ns.configure()
         return ns
 
-    nb_out = NbHybridBackend().compile(build(integ_a, integ_b), eager=True).run(
-        NSTEP, initial_states=[x.copy() for x in ics],
+    py_out = _run_python_network(
+        build(integ_a, integ_b), NSTEP, initial_states=[x.copy() for x in ics],
     )
     cpp_out = CppHybridBackend().run_network(
         build(integ_a, integ_b), NSTEP, initial_states=[x.copy() for x in ics],
     )
-    _assert_close(nb_out, cpp_out, check_ctavg=True)
+    _assert_close(py_out, cpp_out, check_ctavg=True)
 
     # Verify subnet B does not silently inherit subnet A's integrator.
     all_same = CppHybridBackend().run_network(
@@ -335,19 +338,17 @@ def test_fast_path_inter_mode_map_parity():
             source_cvar=(0,), target_cvar=(0,),
         )
         # InterProjection.mode_map is NArray(dtype=np.int_); assign via __dict__
-        # so fractional mode_map weights pass directly to both backends.
+        # so fractional mode_map weights pass directly to both paths.
         proj.__dict__["mode_map"] = np.array([[mm_val]], dtype=np.float64)
         ns = NetworkSet(subnets=[A, B], projections=[proj])
         ns.configure()
         return ns
 
-    nb_out = NbHybridBackend().compile(build(2.5), eager=True).run(
-        NSTEP, initial_states=[x.copy() for x in ics],
-    )
+    py_out = _run_python_network(build(2.5), NSTEP, initial_states=[x.copy() for x in ics])
     cpp_out = CppHybridBackend().run_network(
         build(2.5), NSTEP, initial_states=[x.copy() for x in ics],
     )
-    _assert_close(nb_out, cpp_out, check_ctavg=True)
+    _assert_close(py_out, cpp_out, check_ctavg=True)
 
     # Must scale ctavg by 2.5 relative to mode_map=[[1.0]].
     unit_out = CppHybridBackend().run_network(
@@ -390,13 +391,11 @@ def test_multimode_pre_xi_parity(cfun):
         ns.configure()
         return ns
 
-    nb_out = NbHybridBackend().compile(build(), eager=True).run(
-        NSTEP, initial_states=[x.copy() for x in ics],
-    )
+    py_out = _run_python_network(build(), NSTEP, initial_states=[x.copy() for x in ics])
     cpp_out = CppHybridBackend().run_network(
         build(), NSTEP, initial_states=[x.copy() for x in ics],
     )
-    _assert_close(nb_out, cpp_out, check_ctavg=True)
+    _assert_close(py_out, cpp_out, check_ctavg=True)
     # Coupling across modes must remain distinct.
     assert np.max(np.abs(cpp_out[1][2][..., 1] - cpp_out[1][2][..., 0])) > 1e-2
 
@@ -416,21 +415,18 @@ def test_kuramoto_multi_cvar_inv_n_parity():
         ns.configure()
         return ns
 
-    nb_out = NbHybridBackend().compile(build(), eager=True).run(
-        NSTEP, initial_states=[x.copy() for x in ics],
-    )
+    py_out = _run_python_network(build(), NSTEP, initial_states=[x.copy() for x in ics])
     cpp_out = CppHybridBackend().run_network(
         build(), NSTEP, initial_states=[x.copy() for x in ics],
     )
-    _assert_close(nb_out, cpp_out, check_ctavg=True)
+    _assert_close(py_out, cpp_out, check_ctavg=True)
 
 
 def test_presigmoidal_dynamic_global_t_empty_connectivity():
     """PreSigmoidal(dynamic=True, globalT=True) on 0-nnz connectivity has no NaN/Inf.
 
-    NbHybridBackend currently raises ZeroDivisionError on empty CSR with
-    globalT=True, so CppHybridBackend is cross-checked against an equivalent
-    uncoupled C++ run (finite output, zero ctavg, identical trajectories).
+    Cross-checked against an equivalent uncoupled C++ run (finite output, zero
+    ctavg, identical trajectories).
     """
     ics = _initial_states_pair()
 
@@ -522,7 +518,7 @@ def test_presigmoidal_dynamic_mixed_global_t_sweep_parity():
     ],
 )
 def test_n_modes_gt_8_parity(cfun):
-    """n_modes = 10 (> 8 stack cap) matches NbHybridBackend without dropping modes."""
+    """n_modes = 10 (> 8 stack cap) matches pure-Python NetworkSet without dropping modes."""
     n_modes = 10
     rng = np.random.RandomState(23)
     ic_a = rng.uniform(0.1, 0.5, (2, 3, n_modes)).astype(np.float64)
@@ -547,12 +543,10 @@ def test_n_modes_gt_8_parity(cfun):
         ns.configure()
         return ns
 
-    nb_out = NbHybridBackend().compile(build(), eager=True).run(
-        NSTEP, initial_states=[x.copy() for x in ics],
-    )
+    py_out = _run_python_network(build(), NSTEP, initial_states=[x.copy() for x in ics])
     cpp_out = CppHybridBackend().run_network(
         build(), NSTEP, initial_states=[x.copy() for x in ics],
     )
-    _assert_close(nb_out, cpp_out, check_ctavg=True)
+    _assert_close(py_out, cpp_out, check_ctavg=True)
     assert np.max(np.abs(cpp_out[1][2][:, 0, :, 8])) > 1e-3
     assert np.max(np.abs(cpp_out[1][2][:, 0, :, 9])) > 1e-3

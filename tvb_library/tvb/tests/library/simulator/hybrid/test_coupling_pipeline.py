@@ -26,7 +26,7 @@
 """
 Regression tests for the hybrid-simulator coupling pipeline.
 
-The original ``BaseProjection.apply()`` (and the Numba backend) applied the
+The original ``BaseProjection.apply()`` applied the
 coupling ``pre()`` transform *after* the weighted sum over source nodes:
 
     post(scale * pre(Σ_j w_ij · x_j))
@@ -168,29 +168,23 @@ class TestCouplingPipelineCorrectness:
         np.testing.assert_allclose(actual, correct, rtol=1e-4, atol=1e-5)
 
 
-class TestNumbaCouplingPipeline:
-    """Verify that the Numba backend also applies ``pre()`` per-edge.
+class TestCppCouplingPipeline:
+    """Verify that the C++ hybrid backend also applies ``pre()`` per-edge.
 
-    The Numba simulation kernel (``nb-hybrid-sim.py.mako``) was updated to
-    evaluate ``pre()`` inside the per-edge inner loop before weighting and
-    accumulation.  This test runs a minimal one-step simulation and checks
-    the first-step coupling values against a hand-computed reference.
+    Runs a minimal one-step simulation and checks the first-step coupling
+    values against a hand-computed reference.
     """
 
-    @pytest.mark.skipif(
-        pytest.importorskip("numba", reason="numba not installed") is None,
-        reason="numba not available",
-    )
-    def test_numba_tanh_pre_per_edge(self):
-        """Run a 1-step NbHybridBackend simulation with MontbrioPazoRoxin
+    def test_cpp_tanh_pre_per_edge(self):
+        """Run a 1-step CppHybridBackend simulation with MontbrioPazoRoxin
         and HyperbolicTangent intra-coupling.  ``ctavg`` must match the
         per-edge-pre reference.
         """
+        cpp_hybrid = pytest.importorskip("tvb.simulator.backend.cpp_hybrid")
         from tvb.simulator.models.infinite_theta import MontbrioPazoRoxin
         from tvb.simulator.integrators import HeunDeterministic
         from tvb.simulator.hybrid import Subnetwork, NetworkSet
         from tvb.simulator.hybrid.intra_projection import IntraProjection
-        from tvb.simulator.backend.nb_hybrid import NbHybridBackend
 
         model = MontbrioPazoRoxin()
         model.configure()
@@ -231,7 +225,7 @@ class TestNumbaCouplingPipeline:
         ic[0, :, 0] = [0.1, 0.2, 0.3]   # r (cvar)
         ic[1, :, 0] = [0.0, 0.0, 0.0]   # V
 
-        be = NbHybridBackend()
+        be = cpp_hybrid.CppHybridBackend()
         result = be.run_network(nets, nstep=1, initial_states=[ic])
         times, data, ctavg = result[0]
 
@@ -245,8 +239,8 @@ class TestNumbaCouplingPipeline:
         np.testing.assert_allclose(
             actual, correct, rtol=1e-4, atol=1e-5,
             err_msg=(
-                "Numba backend coupling does not match the per-edge-pre reference. "
-                "The JIT-compiled kernel may be applying pre() after the weighted sum."
+                "C++ backend coupling does not match the per-edge-pre reference. "
+                "The kernel may be applying pre() after the weighted sum."
             ),
         )
 

@@ -39,6 +39,8 @@ state arrays so that code such as ``xs.cortex`` is readable throughout the
 framework.
 """
 
+from __future__ import annotations
+
 import collections
 import numpy as np
 import tvb.basic.neotraits.api as t
@@ -46,7 +48,50 @@ from .subnetwork import Subnetwork
 from .inter_projection import InterProjection
 from .intra_projection import IntraProjection
 from .base_projection import BaseProjection
+from .local_projection import (
+    pool_surface_to_rois,
+    broadcast_rois_to_surface,
+)
 from . import projection_utils
+
+
+_COUPLING_SWEEP_ALIASES = (
+    "coupling_a",
+    "coupling_b",
+    "coupling_scale",
+    "midpoint",
+    "scale",
+    "sigma",
+)
+
+_COUPLING_SWEEP_ALIAS_ATTR = {
+    "coupling_a": "a",
+    "coupling_b": "b",
+    "coupling_scale": "a",
+    "midpoint": "midpoint",
+    "scale": "a",
+    "sigma": "sigma",
+}
+
+_CFUN_SWEEP_ATTRS = {
+    "Linear": ("a", "b"),
+    "Scaling": ("a",),
+    "Sigmoidal": ("a", "sigma", "midpoint", "cmin", "cmax"),
+    "SigmoidalJansenRit": ("a", "e0", "r", "v0", "cmin", "cmax", "midpoint"),
+    "Kuramoto": ("a",),
+    "Difference": ("a",),
+    "HyperbolicTangent": ("a", "midpoint", "sigma", "b"),
+    "PreSigmoidal": ("H", "Q", "G", "P", "theta"),
+}
+
+# Structural model parameters that change cvar/nvar/n_modes/topology shape
+# and cannot be swept in-place (mirrors SweepParamClass.Structural without
+# importing any compiled backend).
+_STRUCTURAL_MODEL_SWEEP_PARAMS = {
+    "Hopfield": frozenset({"dynamic"}),
+    "ReducedSetFitzHughNagumo": frozenset({"number_of_modes", "nu", "nv"}),
+    "ReducedSetHindmarshRose": frozenset({"number_of_modes", "nu", "nv"}),
+}
 
 
 class NetworkSet(t.HasTraits):
@@ -78,10 +123,45 @@ class NetworkSet(t.HasTraits):
         )
         self.States.shape = property(lambda self: [_.shape for _ in self])
 
+    @staticmethod
+    def _is_roi_source(p: InterProjection) -> bool:
+        """Return True if an InterProjection reads ROI-pooled state from a surface source."""
+        src = p.source
+        return (
+            src.surface_region_mapping is not None
+            and src.n_rois > 0
+            and src.n_rois != src.nnodes
+            and p.weights.shape[1] == src.n_rois
+        )
+
+    @staticmethod
+    def _is_roi_target(p: InterProjection) -> bool:
+        """Return True if an InterProjection writes ROI-space coupling to a surface target."""
+        tgt = p.target
+        return (
+            tgt.surface_region_mapping is not None
+            and tgt.n_rois > 0
+            and tgt.n_rois != tgt.nnodes
+            and p.weights.shape[0] == tgt.n_rois
+        )
+
+    def _configure_inter_projection(self, p: InterProjection):
+        """Configure an InterProjection buffer in ROI space or node space as appropriate."""
+        if self._is_roi_source(p) and p.source and p.source.model:
+            p.configure_buffer(
+                p.source.model.nvar,
+                p.source.n_rois,
+                p.source.model.number_of_modes,
+            )
+        else:
+            p.configure()
+
     def configure(self):
         """Configure all inter-subnetwork projections within the network set."""
         for p in self.projections:  # These are InterProjection instances
-            p.configure()
+            if isinstance(p, IntraProjection):
+                continue
+            self._configure_inter_projection(p)
         return self
 
     def _is_merged_mode(self) -> bool:
@@ -230,6 +310,8 @@ class NetworkSet(t.HasTraits):
 
         Fills the history buffers so that early delay lookups return the
         initial state rather than zeros, matching classic TVB behavior.
+        For projections whose source operates in ROI space over a surface
+        subnetwork, the initial state is pooled via :func:`pool_surface_to_rois`.
 
         Parameters
         ----------
@@ -237,18 +319,28 @@ class NetworkSet(t.HasTraits):
             Initial states of all subnetworks.
         """
         # Initialize inter-projection buffers
+        pooled_cache = {}
         for p in self.projections:
             if isinstance(p, IntraProjection):
                 continue
             src = getattr(xs, p.source.name)
+            if self._is_roi_source(p):
+                if (
+                    p._history_buffer is None
+                    or p._history_buffer.shape[1] != p.source.n_rois
+                ):
+                    self._configure_inter_projection(p)
+                if p.source.name not in pooled_cache:
+                    pooled_cache[p.source.name] = pool_surface_to_rois(
+                        src, p.source.surface_region_mapping, p.source.n_rois
+                    )
+                src = pooled_cache[p.source.name]
             for t in range(p._horizon):
                 p.update_buffer(src, t)
 
         # Initialize intra-projection buffers
         for sn, x in zip(self.subnets, xs):
-            for p in sn.projections:
-                for t in range(p._horizon):
-                    p.update_buffer(x, t)
+            sn.init_projection_buffers(x)
 
     def cfun(self, step: int, eff: States) -> States:
         """Compute coupling inputs for all subnetworks from projection buffers.
@@ -283,6 +375,7 @@ class NetworkSet(t.HasTraits):
             contributions from inter-projections.
         """
         aff = self.zero_cvars()
+        pooled_tgt_state_cache = {}
 
         # Process inter-projections (skip intra-projections)
         # Apply projections using buffers from previous state.
@@ -292,7 +385,27 @@ class NetworkSet(t.HasTraits):
                 continue
             tgt = getattr(aff, p.target.name)
             x_i = getattr(eff, p.target.name)
-            p.apply(tgt, step, x_i=x_i)
+            if self._is_roi_target(p):
+                tgt_sn = p.target
+                if tgt_sn.name not in pooled_tgt_state_cache:
+                    pooled_tgt_state_cache[tgt_sn.name] = pool_surface_to_rois(
+                        x_i, tgt_sn.surface_region_mapping, tgt_sn.n_rois
+                    )
+                x_i_roi = pooled_tgt_state_cache[tgt_sn.name]
+                tgt_roi = np.zeros(
+                    (
+                        tgt_sn.model.cvar.size,
+                        tgt_sn.n_rois,
+                        tgt_sn.model.number_of_modes,
+                    ),
+                    dtype=tgt.dtype,
+                )
+                p.apply(tgt_roi, step, x_i=x_i_roi)
+                tgt += broadcast_rois_to_surface(
+                    tgt_roi, tgt_sn.surface_region_mapping
+                )
+            else:
+                p.apply(tgt, step, x_i=x_i)
 
         return aff
 
@@ -333,16 +446,22 @@ class NetworkSet(t.HasTraits):
     def _update_projection_buffers(self, step: int, nxs: States):
         """Update all projection history buffers with post-integration states."""
         # Update inter-projection buffers
+        pooled_cache = {}
         for p in self.projections:
             if isinstance(p, IntraProjection):
                 continue
             src = getattr(nxs, p.source.name)
+            if self._is_roi_source(p):
+                if p.source.name not in pooled_cache:
+                    pooled_cache[p.source.name] = pool_surface_to_rois(
+                        src, p.source.surface_region_mapping, p.source.n_rois
+                    )
+                src = pooled_cache[p.source.name]
             p.update_buffer(src, step)
 
         # Update intra-projection buffers
         for sn, nx in zip(self.subnets, nxs):
-            for p in sn.projections:
-                p.update_buffer(nx, step)
+            sn.update_projection_buffers(step, nx)
 
     def add_projection(
         self, source_name, target_name, source_cvar, target_cvar, **kwargs
@@ -420,7 +539,7 @@ class NetworkSet(t.HasTraits):
         self.projections.append(proj)
 
         # Auto-configure the projection
-        proj.configure()
+        self._configure_inter_projection(proj)
 
         return proj
 
@@ -478,5 +597,100 @@ class NetworkSet(t.HasTraits):
             target_cvar=target_cvar,
             **kwargs,
         )
+
+    def available_sweep_params(self) -> dict:
+        """List valid swept-parameter keys for this network set.
+
+        Pure-Python introspection with no compiled-backend imports.
+
+        Returns
+        -------
+        dict
+            Dictionary with keys:
+
+            - ``"coupling"``: sorted list of standard coupling aliases.
+            - ``"projection"``: concrete ``"<proj>.<attr>"`` and
+              ``"<proj>.scale"`` parameter names for inter- and
+              intra-subnetwork projections.
+            - ``"model"``: ``"<subnet>.<param>"`` model parameter names.
+            - ``"stimulus"``: ``"<subnet>.stim.<idx>.scale"`` stimulus
+              scale parameter names.
+        """
+        acc = {
+            "coupling": [],
+            "projection": [],
+            "model": [],
+            "stimulus": [],
+        }
+        seen_proj = set()
+        available_cfun_attrs = set()
+
+        def _add_projection_params(proj_name: str, proj) -> None:
+            cfun = getattr(proj, "cfun", None)
+            if cfun is not None:
+                cfun_cls = type(cfun).__name__
+                known_attrs = _CFUN_SWEEP_ATTRS.get(cfun_cls)
+                attrs = (
+                    known_attrs
+                    if known_attrs is not None
+                    else (getattr(cfun, "parameter_names", None) or ())
+                )
+                for attr in attrs:
+                    available_cfun_attrs.add(attr)
+                    entry = f"{proj_name}.{attr}"
+                    if entry not in seen_proj:
+                        seen_proj.add(entry)
+                        acc["projection"].append(entry)
+            scale_entry = f"{proj_name}.scale"
+            if scale_entry not in seen_proj:
+                seen_proj.add(scale_entry)
+                acc["projection"].append(scale_entry)
+
+        for sn in getattr(self, "subnets", None) or ():
+            model = getattr(sn, "model", None)
+            if model is not None:
+                structural = set()
+                for cls in type(model).__mro__:
+                    structural.update(_STRUCTURAL_MODEL_SWEEP_PARAMS.get(cls.__name__, ()))
+                names = (
+                    getattr(model, "global_parameter_names", None)
+                    or getattr(model, "parameter_names", None)
+                    or ()
+                )
+                for p in names:
+                    if p in structural:
+                        continue
+                    acc["model"].append(f"{sn.name}.{p}")
+            for si, _stim in enumerate(getattr(sn, "stimuli", None) or ()):
+                acc["stimulus"].append(f"{sn.name}.stim.{si}.scale")
+
+        for proj in getattr(self, "projections", None) or ():
+            if isinstance(proj, IntraProjection):
+                continue
+            raw_name = getattr(proj, "name", None)
+            proj_name = (
+                str(raw_name)
+                if raw_name
+                else f"{proj.source.name}_to_{proj.target.name}"
+            )
+            _add_projection_params(proj_name, proj)
+
+        for sn in getattr(self, "subnets", None) or ():
+            for proj in getattr(sn, "projections", None) or ():
+                raw_name = getattr(proj, "name", None)
+                proj_name = (
+                    f"{sn.name}.intra"
+                    if not raw_name or raw_name == "intra"
+                    else str(raw_name)
+                )
+                _add_projection_params(proj_name, proj)
+
+        acc["coupling"] = [
+            alias
+            for alias in _COUPLING_SWEEP_ALIASES
+            if _COUPLING_SWEEP_ALIAS_ATTR[alias] in available_cfun_attrs
+        ]
+
+        return acc
 
 

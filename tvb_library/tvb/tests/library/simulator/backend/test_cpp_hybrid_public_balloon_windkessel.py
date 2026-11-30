@@ -424,10 +424,9 @@ def test_bw_rejects_native_monitor_disable_for_global_and_local_routes(cpp):
         be.run_network(net, 1, subnet_monitors={"regions": [bw]})
 
 
-@pytest.mark.parametrize("backend", ["python", "numba"])
-def test_bw_rejects_non_cpp_hybrid_simulator(backend):
+def test_bw_rejects_non_cpp_hybrid_simulator():
     with pytest.raises(NotImplementedError, match="explicit C\\+\\+ hybrid backend"):
-        Simulator(nets=_network(), backend=backend, simulation_length=20, monitors=[_monitor()])
+        Simulator(nets=_network(), backend="python", simulation_length=20, monitors=[_monitor()])
 
 
 def test_bw_rejects_classic_attach():
@@ -474,18 +473,6 @@ def test_classic_bw_preflights_before_recording_ordered_companion(monitor_list):
         next(sim(n_steps=1))
     assert sim.calls == calls
     np.testing.assert_array_equal(companion._stock, stock)
-
-
-def test_bw_rejects_direct_numba_and_legacy_numba_sweep():
-    from tvb.simulator.backend.nb_hybrid import NbHybridBackend
-
-    be, net, bw = NbHybridBackend(), _network(), _monitor()
-    with pytest.raises(NotImplementedError, match="not Numba"):
-        be.run_network(net, 1, monitors=[bw])
-    with pytest.raises(NotImplementedError, match="not supported in sweeps"):
-        be.run_sweep(net, [0.0], nstep=1, monitors=[bw])
-    with pytest.raises(NotImplementedError, match="not supported in sweeps"):
-        be.sweep(net, params={}, nstep=1, monitor=bw)
 
 
 def test_bw_rejects_cpp_sweeps(cpp):

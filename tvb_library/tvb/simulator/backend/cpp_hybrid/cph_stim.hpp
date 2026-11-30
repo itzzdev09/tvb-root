@@ -47,14 +47,14 @@
 //    Key methods:
 //      double evaluate_temporal(double t_ms) const;
 //      double evaluate_step(int64_t step_idx_1based, double t_ms) const;
-//      void apply_step(float *sub_c, int n_modes,
+//      void apply_step(float *sub_c, int n_cvar, int sub_n_node, int n_modes,
 //                      int64_t step_idx_1based, double t_ms) const;
 //
 //    `sub_c` layout: (n_cvar, n_node, n_modes, W) float32, accumulating:
 //      sub_c[(((cv * n_node + j) * n_modes + m) * W + w)] +=
 //          spatial(j, w) * temporal(t) * scale * lane_scale(w)
 //
-//    Multi-dt / global step convention (matching backend.py & nb_hybrid):
+//    Multi-dt / global step convention (matching HybridLegacy conventions):
 //      At master iteration `t_abs` (0-based), `step_idx_1based = t_abs + 1`,
 //      and `t_ms = (double)step_idx_1based * (double)dt0_f64`.
 //      For `STIM_DISCRETE_1D`, `idx = step_idx_1based - step_offset` indexes
@@ -237,10 +237,12 @@ struct stim_spec {
   }
 
   // Accumulate stimulus contribution into target subnet coupling buffer `sub_c`
-  // of shape (n_cvar, n_node, n_modes, W).
-  void apply_step(float *sub_c, int n_modes, int64_t step_idx_1based,
-                  double t_ms) const {
-    if (!sub_c || n_node <= 0 || n_modes <= 0 || target_cvars.empty()) return;
+  // of shape (n_cvar, sub_n_node, n_modes, W).
+  void apply_step(float *sub_c, int n_cvar, int sub_n_node, int n_modes,
+                  int64_t step_idx_1based, double t_ms) const {
+    if (!sub_c || n_cvar <= 0 || sub_n_node <= 0 || n_node <= 0 ||
+        n_node > sub_n_node || n_modes <= 0 || target_cvars.empty())
+      return;
 
     const double tv = evaluate_step(step_idx_1based, t_ms);
     if (tv == 0.0) return;
@@ -265,8 +267,9 @@ struct stim_spec {
     if (lane_varying) {
       if (spatial.size() < static_cast<size_t>(n_node) * W) return;
       for (int cv : target_cvars) {
-        if (cv < 0) continue;
-        float *c_cv = sub_c + static_cast<size_t>(cv) * n_node * n_modes * W;
+        if (cv < 0 || cv >= n_cvar) continue;
+        float *c_cv =
+            sub_c + static_cast<size_t>(cv) * sub_n_node * n_modes * W;
         for (int j = 0; j < n_node; j++) {
           const float *sp = spatial.data() + static_cast<size_t>(j) * W;
           std::array<float, W> val{};
@@ -286,8 +289,9 @@ struct stim_spec {
     } else {
       if (spatial.size() < static_cast<size_t>(n_node)) return;
       for (int cv : target_cvars) {
-        if (cv < 0) continue;
-        float *c_cv = sub_c + static_cast<size_t>(cv) * n_node * n_modes * W;
+        if (cv < 0 || cv >= n_cvar) continue;
+        float *c_cv =
+            sub_c + static_cast<size_t>(cv) * sub_n_node * n_modes * W;
         for (int j = 0; j < n_node; j++) {
           const float sp_j = spatial[static_cast<size_t>(j)];
           if (sp_j == 0.0f) continue;
@@ -312,11 +316,12 @@ struct stim_spec {
 // Apply all stimulus specs targeting `subnet_idx` in a single pass.
 template <int W>
 inline void apply_subnet_stims(const std::vector<stim_spec<W>> &stims,
-                               int subnet_idx, float *sub_c, int n_modes,
+                               int subnet_idx, float *sub_c, int n_cvar,
+                               int sub_n_node, int n_modes,
                                int64_t step_idx_1based, double t_ms) {
   for (const auto &st : stims) {
     if (st.subnet_idx == subnet_idx) {
-      st.apply_step(sub_c, n_modes, step_idx_1based, t_ms);
+      st.apply_step(sub_c, n_cvar, sub_n_node, n_modes, step_idx_1based, t_ms);
     }
   }
 }

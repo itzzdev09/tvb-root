@@ -150,9 +150,10 @@ def _native_mixed(width, order=(0, 1), cadence=3):
     sim = _cpp_hybrid.Sim(width)
     sim.set_opts(0, DT, 1)
     declarations = []
+    linear_mid = int(_cpp_hybrid.generic_model_table()["Linear"]["mid"])
     for i, source in enumerate(order):
         nodes, k, indices = ((2, 1, [2, 0]), (1, cadence, [1]))[source]
-        sim.add_subnet(nodes, 1, 1, 1, 4, 0, 1, k=k, dt=k * DT)
+        sim.add_subnet(nodes, 1, 1, 1, linear_mid, 0, 1, k=k, dt=k * DT)
         sim.set_subnet_params(i, np.zeros((nodes, 1, width), np.float32))
         sim.set_voi_specs(i, [0, 0, 0])
         sim.set_subnet_state(i, np.zeros((1, nodes, 1, width), np.float32))

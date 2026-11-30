@@ -19,7 +19,7 @@ What the feature guarantees, and what each test below pins down:
   range, i.e. the pre-feature behaviour (e).
 * Parameter packing is checked against the table the kernel came from and a
   mismatch fails loudly, naming the model (f).
-* A fallback-compiled model still matches the numba reference (g).
+* A fallback-compiled model still matches the pure-Python NetworkSet reference (g).
 
 Model discovery (``dfungen._collect_models``) scans ``tvb.simulator.models``
 via ``pkgutil.iter_modules(pkg.__path__)``, so the "user-defined model" used
@@ -27,9 +27,8 @@ here is a real module dropped on a temporary entry of that ``__path__`` — the
 same route a user's model package takes — rather than a monkeypatched dict.
 The build-time path (``only_supported=True`` / ``--only-supported``, handoff
 item 6 option 2) additionally scopes that scan to the supported model set
-(``dfungen._SUPPORTED_MODEL_CLASSES``/``_SUPPORTED_MODEL_MODULES``, mirroring
-``nb_hybrid._get_supported_models_classes``): unsupported modules are not
-imported, out-of-set dfun classes are not emitted,
+(``dfungen._SUPPORTED_MODEL_CLASSES``/``_SUPPORTED_MODEL_MODULES``):
+unsupported modules are not imported, out-of-set dfun classes are not emitted,
 and strict failure expectations apply to the supported set only.  The runtime
 fallback keeps the full scan, which is why the probe module stays
 discoverable.
@@ -50,10 +49,11 @@ from tvb.simulator.backend import cpp_hybrid as cph_pkg
 from tvb.simulator.backend.cpp_hybrid import _cpp_hybrid, dfungen
 from tvb.simulator.backend.cpp_hybrid import backend as cphb
 from tvb.simulator.backend.cpp_hybrid.backend import CppHybridBackend
-from tvb.simulator.backend.nb_hybrid import NbHybridBackend
 from tvb.simulator.hybrid.network import NetworkSet
 from tvb.simulator.hybrid.subnetwork import Subnetwork
 from tvb.simulator.integrators import HeunDeterministic
+from tvb.simulator.models import ModelsEnum
+from .test_cpp_hybrid_parity import _run_python_network
 
 DT = 0.01
 NSTEP = 20
@@ -178,8 +178,8 @@ def isolated_backend(monkeypatch):
     cache_dir = Path(tempfile.mkdtemp(prefix="tvb_buildgen_cache_"))
     saved = (cphb._GEN_LIB, dict(cphb._GEN_IDS), dict(cphb._GEN_META),
              cphb._BUILTIN_TABLE, CppHybridBackend._CACHE_DIR,
-             os.environ.get("TVB_NHYBRID_CACHE_DIR"))
-    monkeypatch.setenv("TVB_NHYBRID_CACHE_DIR", str(cache_dir))
+             os.environ.get("TVB_CPP_HYBRID_CACHE_DIR"))
+    monkeypatch.setenv("TVB_CPP_HYBRID_CACHE_DIR", str(cache_dir))
     CppHybridBackend._CACHE_DIR = None
     cphb._GEN_LIB, cphb._GEN_IDS, cphb._GEN_META = {}, {}, {}
     try:
@@ -320,10 +320,8 @@ def test_builtin_table_matches_emitted_metadata(emitted_stock):
     src, meta = emitted_stock
     table = _cpp_hybrid.generic_model_table()
 
-    from tvb.simulator.backend.nb_hybrid import _get_supported_models_classes
-    expected_n = sum(
-        1 for c in _get_supported_models_classes() if dfungen._declares_dfuns(c)
-    )
+    expected_generic = dfungen._SUPPORTED_MODEL_CLASSES - set(cphb._MODEL_IDS)
+    expected_n = len(expected_generic)
     assert table, "extension carries no built-in generic model table"
     assert len(table) == expected_n >= 27, (
         f"built-in coverage shrank: {len(table)} models "
@@ -362,18 +360,21 @@ def test_emitted_entry_symbol_matches_the_core_declaration():
                                         entry_name="cph_builtin_dfun")
     assert "int cph_builtin_dfun(int model_id," in build_src
 
-    core_src = (Path(cphb.__file__).parent / "_core.cpp").read_text()
-    assert "#ifdef CPH_HAVE_BUILTIN_GEN" in core_src
-    assert "int cph_builtin_dfun(int model_id," in core_src
-    assert "int cph_builtin_count(void);" in core_src
-    assert "const cph_gen_entry *cph_builtin_entry(int idx);" in core_src
+    pkg_dir = Path(cphb.__file__).parent
+    core_src = (pkg_dir / "_core.cpp").read_text()
+    abi_src = (pkg_dir / "cph_abi.hpp").read_text()
+    assert '#include "cph_abi.hpp"' in core_src
+    assert "#ifdef CPH_HAVE_BUILTIN_GEN" in abi_src
+    assert "int cph_builtin_dfun(int model_id," in abi_src
+    assert "int cph_builtin_count(void);" in abi_src
+    assert "const cph_gen_entry *cph_builtin_entry(int idx);" in abi_src
 
-    # the struct the build emits and the one _core.cpp redeclares must carry
+    # the struct the build emits and the one cph_abi.hpp declares must carry
     # the same fields (they are the same struct across the TU boundary); the
     # signature field is where the dfun fingerprint rides through to
     # generic_model_table()
     assert "const char *signature;" in build_src
-    assert "const char *signature;" in core_src
+    assert "const char *signature;" in abi_src
 
     with pytest.raises(ValueError, match="entry symbol"):
         dfungen.emit_sources(models={}, entry_name="not an identifier")
@@ -405,22 +406,31 @@ def test_backend_uses_the_builtin_table_as_authority(emitted_stock):
 
 
 def test_hand_written_kernels_take_precedence_over_the_builtin_table():
-    """A model with both a hand-written kernel and a generated one keeps id 0..12.
+    """After M2b consolidation, only the 3 custom kernels stay hand-written.
 
-    The generated table covers every model declaring ``state_variable_dfuns``,
-    which includes several that also have hand-written kernels (JansenRit,
-    WilsonCowan, Epileptor, ...).  Parity for those was established against
-    the hand-written kernels, so they must keep resolving to ids 0..12 even
-    though a generated kernel for them is compiled into the extension too.
+    The 10 former duplicate hand-written models (JansenRit, WilsonCowan,
+    Epileptor, MontbrioPazoRoxin, ...) are retired and resolve directly to
+    their built-in generated kernels (id >= GENERIC_FIRST), while the 3 custom
+    C++ kernels (ZerlautAdaptationFirstOrder, ZerlautAdaptationSecondOrder,
+    CerebellarMF) keep their hand-written ids 10..12 with zero overlap.
     """
     table = _cpp_hybrid.generic_model_table()
     backend = CppHybridBackend()
-    overlap = sorted(set(cphb._MODEL_IDS) & set(table))
-    assert overlap, "expected generated kernels alongside the hand-written ones"
-    for name in overlap:
+    assert set(cphb._MODEL_IDS) == {
+        "ZerlautAdaptationFirstOrder",
+        "ZerlautAdaptationSecondOrder",
+        "CerebellarMF",
+    }
+    assert sorted(set(cphb._MODEL_IDS) & set(table)) == []
+    from tvb.simulator import models as tvb_models
+    for name, expected_id in cphb._MODEL_IDS.items():
+        m = getattr(tvb_models, name)()
+        m.configure()
+        model_id = backend._model_key(m)[0]
+        assert model_id == expected_id < GENERIC_FIRST
+    for name in ("MontbrioPazoRoxin", "JansenRit", "WilsonCowan", "Epileptor"):
         model_id = backend._model_key(_stock_model(name))[0]
-        assert model_id == cphb._MODEL_IDS[name] < GENERIC_FIRST
-        assert int(table[name]["mid"]) >= GENERIC_FIRST
+        assert model_id == int(table[name]["mid"]) >= GENERIC_FIRST
 
 
 # ---------------------------------------------------------------------------
@@ -642,37 +652,31 @@ def test_matching_parameters_are_accepted():
 
 
 # ---------------------------------------------------------------------------
-# (g) the runtime fallback still matches the numba reference
+# (g) the runtime fallback still matches pure-Python NetworkSet.step
 # ---------------------------------------------------------------------------
 
 @_SKIP_WASM_RUNTIME_COMPILE
-def test_runtime_fallback_model_matches_numba(probe_class, isolated_backend,
-                                              small_runtime_model_set,
-                                              monkeypatch):
-    """A fallback-compiled model matches NbHybridBackend at float32 tolerance.
+def test_runtime_fallback_model_matches_python(probe_class, isolated_backend,
+                                               small_runtime_model_set):
+    """A fallback-compiled model matches pure-Python NetworkSet at float32 tolerance.
 
     The fallback library is compiled without ``-ffp-contract=off`` (the
     runtime g++ command does not pass it), so this is a tolerance comparison,
-    not a bitwise one.  nb_hybrid keeps a fixed supported-model list, so the
-    probe is added to that list for the duration of the test.
+    not a bitwise one.
     """
-    import tvb.simulator.backend.nb_hybrid as nbh
-    nbh._get_supported_models_classes()
-    monkeypatch.setattr(nbh, "_SUPPORTED_MODELS_CACHE",
-                        tuple(nbh._SUPPORTED_MODELS_CACHE) + (probe_class,))
-
     model = probe_class()
     model.configure()
     cpp_data = _run_cpp(model)
-    nb_data = np.asarray(
-        NbHybridBackend().compile(_network([model]), eager=True).run(NSTEP)[0][1])
+    py_data = np.asarray(
+        _run_python_network(_network([model]), NSTEP)[0][1]
+    )
 
-    assert cpp_data.shape == nb_data.shape
+    assert cpp_data.shape == py_data.shape
     assert cphb._GEN_LIB, "the runtime library was not compiled"
     assert PROBE_NAME in cphb._GEN_IDS
-    np.testing.assert_allclose(cpp_data, nb_data, rtol=1e-3, atol=1e-4,
+    np.testing.assert_allclose(cpp_data, py_data, rtol=1e-3, atol=1e-4,
                                err_msg="runtime-compiled dfun diverged from "
-                                       "the numba reference")
+                                       "the pure-Python reference")
 
 
 # ---------------------------------------------------------------------------
@@ -682,7 +686,7 @@ def test_runtime_fallback_model_matches_numba(probe_class, isolated_backend,
 # the kernel's table, but only for *shapes*.  A class named ``CoombesByrne``
 # with the same parameters and different equations therefore used to resolve
 # to the stock built-in id and silently run the stock kernel.  The fingerprint
-# closes that hole: ``model_dfun_signature`` is computed identically at
+# closes that hole: ``kernel_def_fingerprint`` is computed identically at
 # emission (stored in meta, carried in the emitted table row, exposed by
 # ``generic_model_table()``) and at validation (``backend._model_key``).
 
@@ -788,18 +792,18 @@ def test_builtin_table_signatures_are_64_hex(emitted_stock):
 def test_builtin_table_signatures_match_model_dfun_signature(emitted_stock):
     """Emission- and validation-side fingerprints agree for every built-in.
 
-    ``model_dfun_signature`` is the single canonical function; the meta dict
-    and the extension table were both produced by it at emission time, so
-    recomputing it on a fresh instance of the same class must reproduce the
-    stored value for all supported stock generic models (27 models, ids 100..126) -
-    otherwise the guard would reject stock models.
+    ``kernel_def_fingerprint`` is the canonical kernel-definition fingerprint;
+    the meta dict and the extension table were both produced by it at emission
+    time, so recomputing it on a fresh instance of the same class must
+    reproduce the stored value for all supported stock generic models
+    (27 models, ids 100..126) - otherwise the guard would reject stock models.
     """
     _, meta = emitted_stock
     table = _cpp_hybrid.generic_model_table()
     ids = sorted(int(m["mid"]) for m in meta.values())
     assert ids == list(range(GENERIC_FIRST, GENERIC_FIRST + len(ids))), ids
     for name, m in sorted(meta.items()):
-        got = dfungen.model_dfun_signature(_stock_model(name))
+        got = dfungen.kernel_def_fingerprint(_stock_model(name))
         assert _SIG_RE.fullmatch(got), name
         assert got == str(m["signature"]) == str(table[name]["signature"]), name
 
@@ -813,8 +817,8 @@ def test_model_dfun_signature_is_stable_and_sensitive(shadow_pkg):
     and coupling terms are identical.
     """
     real = _stock_model("CoombesByrne")
-    s_real = dfungen.model_dfun_signature(real)
-    assert dfungen.model_dfun_signature(real) == s_real
+    s_real = dfungen.kernel_def_fingerprint(real)
+    assert dfungen.kernel_def_fingerprint(real) == s_real
 
     altered = shadow_pkg.altered()
     altered.configure()
@@ -829,8 +833,8 @@ def test_model_dfun_signature_is_stable_and_sensitive(shadow_pkg):
     assert CppHybridBackend()._packing_parm_names(
         identical, table) == parm == [str(p) for p in table["parm_names"]]
 
-    s_altered = dfungen.model_dfun_signature(altered)
-    s_identical = dfungen.model_dfun_signature(identical)
+    s_altered = dfungen.kernel_def_fingerprint(altered)
+    s_identical = dfungen.kernel_def_fingerprint(identical)
     assert len(s_real) == len(s_altered) == 64
     assert s_identical == s_real
     assert s_altered != s_real
@@ -882,7 +886,7 @@ def test_model_dfun_signature_invariant_to_spatial_parameters():
     ``Model.global_parameter_names`` and ``Model.spatial_parameter_names``
     partition ``model.parameter_names`` by array size, so setting a parameter
     to a per-node vector moves it from global to spatial.  Neither
-    ``model_dfun_signature`` nor emitted ``parm_names`` slot ordering may
+    ``kernel_def_fingerprint`` nor emitted ``parm_names`` slot ordering may
     change when a leading, middle, or trailing parameter becomes spatial.
     """
     from tvb.simulator.models.gast_solla_kennedy import GastSollaKennedy
@@ -890,7 +894,7 @@ def test_model_dfun_signature_invariant_to_spatial_parameters():
 
     cb_scalar = CoombesByrne()
     cb_scalar.configure()
-    cb_sig = dfungen.model_dfun_signature(cb_scalar)
+    cb_sig = dfungen.kernel_def_fingerprint(cb_scalar)
     _, cb_meta_scalar = dfungen.emit_sources(models={"CoombesByrne": cb_scalar})
 
     for kwargs in (
@@ -901,7 +905,7 @@ def test_model_dfun_signature_invariant_to_spatial_parameters():
         cb_spat = CoombesByrne(**kwargs)
         cb_spat.configure()
         assert cb_spat.spatial_parameter_names
-        assert dfungen.model_dfun_signature(cb_spat) == cb_sig
+        assert dfungen.kernel_def_fingerprint(cb_spat) == cb_sig
         _, cb_meta_spat = dfungen.emit_sources(models={"CoombesByrne": cb_spat})
         assert cb_meta_spat["CoombesByrne"]["parm_names"] == cb_meta_scalar["CoombesByrne"]["parm_names"]
         assert cb_meta_spat["CoombesByrne"]["signature"] == cb_sig
@@ -912,7 +916,7 @@ def test_model_dfun_signature_invariant_to_spatial_parameters():
 
     gsk_scalar = GastSollaKennedy()
     gsk_scalar.configure()
-    gsk_sig = dfungen.model_dfun_signature(gsk_scalar)
+    gsk_sig = dfungen.kernel_def_fingerprint(gsk_scalar)
     _, gsk_meta_scalar = dfungen.emit_sources(models={"GastSollaKennedy": gsk_scalar})
 
     for kwargs in (
@@ -922,7 +926,7 @@ def test_model_dfun_signature_invariant_to_spatial_parameters():
         gsk_spat = GastSollaKennedy(**kwargs)
         gsk_spat.configure()
         assert gsk_spat.spatial_parameter_names
-        assert dfungen.model_dfun_signature(gsk_spat) == gsk_sig
+        assert dfungen.kernel_def_fingerprint(gsk_spat) == gsk_sig
         _, gsk_meta_spat = dfungen.emit_sources(models={"GastSollaKennedy": gsk_spat})
         assert gsk_meta_spat["GastSollaKennedy"]["parm_names"] == gsk_meta_scalar["GastSollaKennedy"]["parm_names"]
         assert gsk_meta_spat["GastSollaKennedy"]["signature"] == gsk_sig
@@ -933,7 +937,9 @@ def test_model_dfun_signature_invariant_to_spatial_parameters():
 
 
 def test_model_dfun_signature_sensitive_to_constants_mode_and_derived_matrices():
-    """Genuine changes to constants, dfun_mode, derived_matrix_data, or parm set flip the hash."""
+    """Genuine changes to constants, dfun_mode, or parm set flip kernel_def_fingerprint;
+    runtime derived-matrix mutations keep kernel_def_fingerprint invariant while flipping
+    configured_instance_fingerprint (and legacy model_dfun_signature)."""
     from tvb.basic.neotraits.api import Final
     from tvb.simulator.models.k_ion_exchange import KIonEx
     from tvb.simulator.models.stefanescu_jirsa import ReducedSetFitzHughNagumo
@@ -948,29 +954,31 @@ def test_model_dfun_signature_sensitive_to_constants_mode_and_derived_matrices()
     kion_base.configure()
     kion_mut = MutConstKIonEx()
     kion_mut.configure()
-    assert dfungen.model_dfun_signature(kion_mut) != dfungen.model_dfun_signature(kion_base)
+    assert dfungen.kernel_def_fingerprint(kion_mut) != dfungen.kernel_def_fingerprint(kion_base)
 
     rsfn_base = ReducedSetFitzHughNagumo()
     rsfn_base.configure()
-    sig_rsfn = dfungen.model_dfun_signature(rsfn_base)
+    kdf_rsfn = dfungen.kernel_def_fingerprint(rsfn_base)
+    inst_rsfn = dfungen.configured_instance_fingerprint(rsfn_base)
 
     rsfn_dm = ReducedSetFitzHughNagumo()
     rsfn_dm.configure()
     rsfn_dm.e_i = rsfn_dm.e_i + 0.1
-    assert dfungen.model_dfun_signature(rsfn_dm) != sig_rsfn
+    assert dfungen.kernel_def_fingerprint(rsfn_dm) == kdf_rsfn
+    assert dfungen.configured_instance_fingerprint(rsfn_dm) != inst_rsfn
 
     rsfn_mode = ReducedSetFitzHughNagumo()
     rsfn_mode.configure()
     rsfn_mode.dfun_mode = None
-    assert dfungen.model_dfun_signature(rsfn_mode) != sig_rsfn
+    assert dfungen.kernel_def_fingerprint(rsfn_mode) != kdf_rsfn
 
     cb_base = _stock_model("CoombesByrne")
     cb_extra = _coombesbyrne_with_params(list(cb_base.parameter_names) + ["bogus"])
-    assert dfungen.model_dfun_signature(cb_extra) != dfungen.model_dfun_signature(cb_base)
+    assert dfungen.kernel_def_fingerprint(cb_extra) != dfungen.kernel_def_fingerprint(cb_base)
     cb_renamed = _coombesbyrne_with_params(
         ["etax" if n == "eta" else n for n in cb_base.parameter_names]
     )
-    assert dfungen.model_dfun_signature(cb_renamed) != dfungen.model_dfun_signature(cb_base)
+    assert dfungen.kernel_def_fingerprint(cb_renamed) != dfungen.kernel_def_fingerprint(cb_base)
 
 
 # ---------------------------------------------------------------------------
@@ -990,10 +998,7 @@ def test_runtime_library_has_no_builtin_kernels(probe_class, isolated_backend,
     kernel and gap-pads the built-in range with ``nullptr`` — the built-in
     ids fall through to the prebuilt extension's table.
     """
-    from tvb.simulator.backend.nb_hybrid import _get_supported_models_classes
-    expected_n = sum(
-        1 for c in _get_supported_models_classes() if dfungen._declares_dfuns(c)
-    )
+    expected_n = len(dfungen._SUPPORTED_MODEL_CLASSES - set(cphb._MODEL_IDS))
     builtin = cphb._builtin_model_table()
     assert len(builtin) == expected_n >= 27
     builtin_ids = sorted(int(m["mid"]) for m in builtin.values())
@@ -1071,7 +1076,7 @@ def test_generate_lib_exclude_filters_discovered_models(isolated_backend,
     for name in RUNTIME_MODEL_NAMES[1:]:
         assert name not in ids
         assert f'"{name}"' not in src, f"excluded model {name} still emitted"
-        assert dfungen.model_dfun_signature(models[name]) not in src
+        assert dfungen.kernel_def_fingerprint(models[name]) not in src
     assert f"dfun_gen_{start_id}" in src
 
     n_models = int(re.search(r"#define N_GEN_MODELS (\d+)", src).group(1))
@@ -1090,23 +1095,22 @@ def test_generate_lib_exclude_filters_discovered_models(isolated_backend,
 # ---------------------------------------------------------------------------
 # (j) supported-set scoping (handoff item 6, option 2)
 # ---------------------------------------------------------------------------
-# The build emits only the models the hybrid backends actually support (the
-# 29 classes of nb_hybrid._get_supported_models_classes) -- CMake passes
-# ``--only-supported`` -- so the built-in table is exactly the documented
-# support list and unsupported model code in the tree cannot break or slow
-# the build.  The runtime fallback keeps full discovery, so a dfun model
-# outside the supported set still simulates (compiled on first use).
+# The build emits only the expression-driven stock models in
+# dfungen._SUPPORTED_MODEL_CLASSES -- CMake passes ``--only-supported`` -- so
+# the built-in table is exactly the documented support list and unsupported
+# model code in the tree cannot break or slow the build.  The runtime fallback
+# keeps full discovery, so a dfun model outside the supported set still
+# simulates (compiled on first use).
 
 def test_supported_only_scopes_emission_to_the_supported_set(tmp_path):
     """``only_supported=True`` emits exactly the supported dfun models.
 
     Full discovery (the runtime path) finds every discoverable dfun model,
     including out-of-set / user models; scoped discovery (the build path)
-    emits only the supported expression-driven classes (now including
-    ``DecoBalancedExcInh``, i.e. 27 generic kernels).  The two numba-only
-    supported models (CerebellarMF, ZerlautAdaptationFirstOrder) declare no
-    ``state_variable_dfuns`` and are not generic candidates, so they are
-    absent from both.
+    emits only the supported expression-driven classes (27 generic kernels).
+    The custom hand-written models (CerebellarMF, ZerlautAdaptationFirstOrder,
+    ZerlautAdaptationSecondOrder) declare no ``state_variable_dfuns`` and are
+    not generic candidates, so they are absent from both.
     """
     out_of_set_src = _PROBE_SOURCE.replace("class AaaProbe(Model):", "class OutOfSetProbe(Model):")
     (tmp_path / "out_of_set_probe.py").write_text(out_of_set_src, encoding="utf-8")
@@ -1128,25 +1132,33 @@ def test_supported_only_scopes_emission_to_the_supported_set(tmp_path):
     assert (set(full) - set(scoped)).isdisjoint(
         dfungen._SUPPORTED_MODEL_CLASSES)
 
-    from tvb.simulator.backend.nb_hybrid import _get_supported_models_classes
-    supported = _get_supported_models_classes()
-    expected = {c.__name__ for c in supported
-                if dfungen._declares_dfuns(c)}
+    expected = dfungen._SUPPORTED_MODEL_CLASSES - set(cphb._MODEL_IDS)
     assert set(scoped) == expected
 
 
-def test_supported_set_mirrors_nb_hybrid():
-    """dfungen's scoping constants equal nb_hybrid's support list.
+def test_supported_set_matches_builtin_table_and_custom_models():
+    """dfungen's scoping constants align with generic_model_table() + 3 custom models.
 
-    The build-time constants must not drift from the runtime support list: one
-    extra class would silently widen the built-in table, one missing class
-    would silently drop a kernel the backend documents as supported.
+    The build-time constants must not drift from the compiled extension and
+    ModelsEnum: generic_model_table() holds all 27 expression-driven stock
+    models, and adding the 3 custom C++ models covers all 30 concrete
+    ModelsEnum classes.
     """
-    from tvb.simulator.backend.nb_hybrid import _get_supported_models_classes
-    classes = _get_supported_models_classes()
-    assert dfungen._SUPPORTED_MODEL_CLASSES == {c.__name__ for c in classes}
+    table = _cpp_hybrid.generic_model_table()
+    custom = set(cphb._MODEL_IDS)
+    assert custom == {
+        "ZerlautAdaptationFirstOrder",
+        "ZerlautAdaptationSecondOrder",
+        "CerebellarMF",
+    }
+    assert set(table) == dfungen._SUPPORTED_MODEL_CLASSES - custom
+    all_30 = {e.value for e in ModelsEnum if e != ModelsEnum.BASE_MODEL}
+    assert set(table) | custom == all_30
+    assert dfungen._SUPPORTED_MODEL_CLASSES | custom == all_30
     assert dfungen._SUPPORTED_MODEL_MODULES == {
-        c.__module__.split(".")[-1] for c in classes}
+        ModelsEnum(name).get_class().__module__.split(".")[-1]
+        for name in dfungen._SUPPORTED_MODEL_CLASSES
+    }
 
 
 def test_supported_only_strict_mode_stays_loud_but_scoped(monkeypatch):

@@ -5,7 +5,7 @@
 // SIMD lane dimension (W), so model dfuns and coupling math vectorize across
 // batch members. State per subnet: (n_svar, n_node, W) float32.
 //
-// Coupling semantics match nb_hybrid: the weighted delayed sum is computed
+// Coupling semantics match HybridLegacy: the weighted delayed sum is computed
 // once per step from the source history (slot t-1-delay), the post-cfun is
 // applied, and the same coupling is used for both Heun stages.
 
@@ -26,41 +26,15 @@
 #include <string>
 #include <vector>
 
-// ---- build-time generated ("built-in") generic dfuns -----------------------
-//
-// When the package build ran dfungen (CMakeLists.txt, TVB_CPP_GENERATE_MODELS),
-// the generated kernels and their metadata table are compiled into this module
-// and CPH_HAVE_BUILTIN_GEN is defined.  What follows redeclares the entry
-// points dfungen.emit_sources emits; the declarations must stay identical to
-// that emission.  cph_builtin_dfun returns 1 when it handled the model id and
-// 0 when the id is not in the built-in table, which is what lets dfun_dispatch
-// fall back to the runtime-injected dfun for models the build did not know
-// about.  Without the macro nothing is declared and dispatch stays exactly as
-// it was: the runtime pointer only.
-#ifdef CPH_HAVE_BUILTIN_GEN
-#define CPH_GEN_ENTRY_DEFINED 1
-extern "C" {
-typedef struct cph_gen_entry {
-  const char *name;               /* model class name */
-  int mid;                        /* model id (>= 100) */
-  int n_parm, n_cvar, n_svar;     /* buffer shapes the kernel expects */
-  const char *const *parm_names;  /* parr packing order */
-  const char *signature;          /* dfun fingerprint (model_dfun_signature) */
-} cph_gen_entry;
-int cph_builtin_dfun(int model_id, float *dx, const float *x, int node,
-                     int mode, int n_node, int n_modes, const float *c,
-                     const float *p, int n_parm, int Wn);
-int cph_builtin_count(void);
-const cph_gen_entry *cph_builtin_entry(int idx);
-}
-#endif
-
+#include "cph_abi.hpp"
 #include "cph_coupling.hpp"
 #include "cph_dfuns.hpp"
 #include "cph_features.hpp"
+#include "cph_isa_probe.hpp"
 #include "cph_monitors.hpp"
 #include "cph_rng.hpp"
 #include "cph_stim.hpp"
+#include "cpp/cph_isa_dispatch.hpp"
 
 namespace nb = nanobind;
 
@@ -70,11 +44,21 @@ namespace nb = nanobind;
 // (k, i, ...) indexing.  Output arrays are backed by a capsule-owned buffer
 // so the numpy view handed to Python keeps the memory alive (same lifetime
 // semantics as the former binding layer's shape-constructed numpy arrays).
+static inline size_t checked_mul_size(size_t a, size_t b, const char *ctx) {
+  if (a != 0u && b > std::numeric_limits<size_t>::max() / a) {
+    throw std::overflow_error(std::string(ctx) + ": array size overflow");
+  }
+  return a * b;
+}
+
 template <typename T>
 static nb::ndarray<nb::numpy, T> make_owned_array(
     const std::vector<size_t> &shape) {
-  size_t n = 1;
-  for (size_t s : shape) n *= s;
+  size_t n = 1u;
+  for (size_t s : shape) {
+    n = checked_mul_size(n, s, "make_owned_array");
+  }
+  (void)checked_mul_size(n, sizeof(T), "make_owned_array");
   T *buf = new T[n]();
   nb::capsule owner(buf,
                     [](void *p) noexcept { delete[] static_cast<T *>(p); });
@@ -903,20 +887,25 @@ template <int W> struct simw {
 
   void set_stim_specs(int si, nb::list specs) {
     if (si < 0 || (size_t)si >= sn.size())
-      throw std::runtime_error("bad subnet index in set_stim_specs");
-    stim_specs.erase(
-        std::remove_if(stim_specs.begin(), stim_specs.end(),
-                       [si](const stim_spec<W> &s) {
-                         return s.subnet_idx == si;
-                       }),
-        stim_specs.end());
+      throw std::out_of_range("bad subnet index in set_stim_specs");
+    const auto &sub = sn[si];
+    std::vector<stim_spec<W>> parsed;
+    parsed.reserve(specs.size());
     for (auto item : specs) {
       nb::dict d = nb::cast<nb::dict>(item);
       stim_spec<W> sp;
       sp.subnet_idx = si;
-      sp.n_node = dict_get_or<int>(d, "n_node", sn[si].n_node);
+      sp.n_node = dict_get_or<int>(d, "n_node", sub.n_node);
+      if (sp.n_node < 0 || sp.n_node > sub.n_node)
+        throw std::invalid_argument(
+            "set_stim_specs: n_node out of range for subnet");
       if (d.contains("target_cvars") && !d["target_cvars"].is_none())
         sp.target_cvars = to_int_vec(d["target_cvars"]);
+      for (int cv : sp.target_cvars) {
+        if (cv < 0 || cv >= sub.n_cvar)
+          throw std::out_of_range(
+              "set_stim_specs: target_cvar out of range for subnet");
+      }
       if (d.contains("spatial") && !d["spatial"].is_none()) {
         sp.spatial = to_float_vec(d["spatial"]);
         if (d.contains("lane_varying") && !d["lane_varying"].is_none()) {
@@ -940,8 +929,15 @@ template <int W> struct simw {
       sp.scale = dict_get_or<float>(d, "scale", 1.0f);
       if (d.contains("lane_scale") && !d["lane_scale"].is_none())
         sp.lane_scale = to_float_vec(d["lane_scale"]);
-      stim_specs.push_back(std::move(sp));
+      parsed.push_back(std::move(sp));
     }
+    stim_specs.erase(
+        std::remove_if(stim_specs.begin(), stim_specs.end(),
+                       [si](const stim_spec<W> &s) {
+                         return s.subnet_idx == si;
+                       }),
+        stim_specs.end());
+    for (auto &sp : parsed) stim_specs.push_back(std::move(sp));
   }
 
   void clear_stim_specs() { stim_specs.clear(); }
@@ -1207,7 +1203,8 @@ template <int W> struct simw {
             }
             if (!stim_specs.empty()) {
               apply_subnet_stims<W>(stim_specs, (int)s, sub.c.data(),
-                                    sub.n_modes, (int64_t)t_abs + 1,
+                                    sub.n_cvar, sub.n_node, sub.n_modes,
+                                    (int64_t)t_abs + 1,
                                     (double)(t_abs + 1u) * (double)dt);
             }
 
@@ -1373,6 +1370,7 @@ struct sim {
   std::unique_ptr<simw<16>> s16;
 
   explicit sim(int width_ = 8) : width(width_) {
+    cph::require_supported_isa();
     if (width_ != 1 && width_ != 4 && width_ != 8 && width_ != 16) {
       throw std::invalid_argument(
           "Sim width must be one of {1, 4, 8, 16}, got " +
@@ -1446,18 +1444,31 @@ struct sim {
                       nb::object mode_map_obj) {
     ensure_sim();
     dispatch([&](auto &sw) {
+      if (src_sn < 0 || (size_t)src_sn >= sw.sn.size())
+        throw std::out_of_range("add_projection: src_sn out of range");
+      if (tgt_sn < 0 || (size_t)tgt_sn >= sw.sn.size())
+        throw std::out_of_range("add_projection: tgt_sn out of range");
+      const auto &src = sw.sn[src_sn];
+      const auto &tgt = sw.sn[tgt_sn];
+      if (tgt_cvar < 0 || tgt_cvar >= tgt.n_cvar)
+        throw std::out_of_range("add_projection: tgt_cvar out of range");
+      if (tgt_state_cvar < 0 || tgt_state_cvar >= tgt.n_svar)
+        throw std::out_of_range("add_projection: tgt_state_cvar out of range");
+      if (n_cfun_parm < 0)
+        throw std::invalid_argument("add_projection: n_cfun_parm must be non-negative");
       constexpr int W = std::remove_reference_t<decltype(sw)>::W_CONST;
       proj<W> p;
       p.src_sn = src_sn;
       p.tgt_sn = tgt_sn;
-      _fill_proj(p, w, idx, ptr, del, cfun_id, src_cvars, tgt_cvar,
+      _fill_proj(p, src, tgt, w, idx, ptr, del, cfun_id, src_cvars, tgt_cvar,
                  n_cfun_parm, scale, ts, tgt_state_cvar, mode_map_obj);
       sw.pr.push_back(std::move(p));
     });
   }
 
   template <int W>
-  void _fill_proj(proj<W> &p, nb::ndarray<nb::numpy, float> w,
+  void _fill_proj(proj<W> &p, const subnet<W> &src, const subnet<W> &tgt,
+                  nb::ndarray<nb::numpy, float> w,
                   nb::ndarray<nb::numpy, uint32_t> idx,
                   nb::ndarray<nb::numpy, uint32_t> ptr,
                   nb::ndarray<nb::numpy, uint32_t> del, int cfun_id,
@@ -1482,26 +1493,61 @@ struct sim {
     p.scale = scale;
     p.cfun_id = cfun_id;
     auto S = src_cvars.view<nb::ndim<1>>();
-    for (size_t k = 0; k < S.shape(0); k++) p.src_cvars.push_back(S(k));
+    p.src_cvars.reserve(S.shape(0));
+    for (size_t k = 0; k < S.shape(0); k++) {
+      const int scv = S(k);
+      if (scv < 0 || scv >= src.n_svar)
+        throw std::out_of_range("add_projection: src_cvar out of range");
+      p.src_cvars.push_back(scv);
+    }
     p.tgt_cvar = tgt_cvar;
     p.n_cfun_parm = n_cfun_parm;
     auto W_ = w.view<nb::ndim<1>>();
     auto I_ = idx.view<nb::ndim<1>>();
     auto T_ = ptr.view<nb::ndim<1>>();
     auto D_ = del.view<nb::ndim<1>>();
-    p.w.resize(W_.shape(0));
-    for (size_t k = 0; k < W_.shape(0); k++) p.w[k] = W_(k);
-    p.idx.resize(I_.shape(0));
-    for (size_t k = 0; k < I_.shape(0); k++) p.idx[k] = I_(k);
+    const size_t nnz = W_.shape(0);
+    if (I_.shape(0) != nnz || D_.shape(0) != nnz)
+      throw std::invalid_argument(
+          "add_projection: w, idx, and del must have identical length");
+    if (T_.shape(0) != (size_t)tgt.n_node + 1u)
+      throw std::invalid_argument(
+          "add_projection: ptr length must equal tgt.n_node + 1");
+    if (T_(0) != 0u)
+      throw std::invalid_argument("add_projection: ptr[0] must be 0");
     p.ptr.resize(T_.shape(0));
-    for (size_t k = 0; k < T_.shape(0); k++) p.ptr[k] = T_(k);
-    p.del.resize(D_.shape(0));
-    for (size_t k = 0; k < D_.shape(0); k++) p.del[k] = D_(k);
+    p.ptr[0] = T_(0);
+    for (size_t k = 1; k < T_.shape(0); k++) {
+      const uint32_t cur = T_(k);
+      if (cur < p.ptr[k - 1])
+        throw std::invalid_argument(
+            "add_projection: ptr must be non-decreasing");
+      p.ptr[k] = cur;
+    }
+    if ((size_t)p.ptr.back() != nnz)
+      throw std::invalid_argument("add_projection: ptr.back() must equal nnz");
+    p.w.resize(nnz);
+    p.idx.resize(nnz);
+    p.del.resize(nnz);
+    for (size_t k = 0; k < nnz; k++) {
+      const uint32_t col = I_(k);
+      if (col >= (uint32_t)src.n_node)
+        throw std::out_of_range("add_projection: idx value out of range");
+      const uint32_t d = D_(k);
+      if (src.H < 2u || d >= src.H - 1u)
+        throw std::out_of_range(
+            "add_projection: delay exceeds source history horizon");
+      p.w[k] = W_(k);
+      p.idx[k] = col;
+      p.del[k] = d;
+    }
     p.cfp.assign((size_t)n_cfun_parm * W, 0.f);
   }
 
   void set_subnet_params(int si, nb::ndarray<nb::numpy, float> v) {
     dispatch([&](auto &s) {
+      if (si < 0 || (size_t)si >= s.sn.size())
+        throw std::out_of_range("bad subnet index in set_subnet_params");
       auto &sn = s.sn[si];
       auto V = v.view<nb::ndim<3>>();
       if ((int)V.shape(0) != sn.n_node || (int)V.shape(1) != sn.n_parm ||
@@ -1517,13 +1563,20 @@ struct sim {
 
   void set_subnet_state(int si, nb::ndarray<nb::numpy, float> v) {
     dispatch([&](auto &s) {
+      if (si < 0 || (size_t)si >= s.sn.size())
+        throw std::out_of_range("bad subnet index in set_subnet_state");
       auto &sn = s.sn[si];
       const int W = std::remove_reference_t<decltype(s)>::W_CONST;
       auto V = v.view<nb::ndim<4>>();
       if ((int)V.shape(0) != sn.n_svar || (int)V.shape(1) != sn.n_node ||
           (int)V.shape(2) != sn.n_modes || (int)V.shape(3) != W)
         throw std::runtime_error("bad state shape");
-      std::memcpy(sn.x.data(), v.data(), sn.x.size() * sizeof(float));
+      size_t pos = 0;
+      for (int sv = 0; sv < sn.n_svar; sv++)
+        for (int j = 0; j < sn.n_node; j++)
+          for (int m = 0; m < sn.n_modes; m++)
+            for (int i = 0; i < W; i++)
+              sn.x[pos++] = V(sv, j, m, i);
       const size_t rows = (size_t)sn.n_svar * sn.n_node * sn.n_modes;
       for (size_t row = 0; row < rows; row++) {
         const size_t svar = row / ((size_t)sn.n_node * sn.n_modes);
@@ -1555,6 +1608,8 @@ struct sim {
   nb::ndarray<nb::numpy, float> get_subnet_state(int si) {
     nb::ndarray<nb::numpy, float> out;
     dispatch([&](auto &s) {
+      if (si < 0 || (size_t)si >= s.sn.size())
+        throw std::out_of_range("bad subnet index in get_subnet_state");
       auto &sn = s.sn[si];
       const int W = std::remove_reference_t<decltype(s)>::W_CONST;
       out = make_owned_array<float>({(size_t)sn.n_svar, (size_t)sn.n_node,
@@ -1650,10 +1705,14 @@ struct sim {
 
   void set_cfun_params(int pi, nb::ndarray<nb::numpy, float> v) {
     dispatch([&](auto &s) {
+      if (pi < 0 || (size_t)pi >= s.pr.size())
+        throw std::out_of_range("bad projection index in set_cfun_params");
       auto &p = s.pr[pi];
       const int W = std::remove_reference_t<decltype(s)>::W_CONST;
       auto V = v.view<nb::ndim<2>>();
       if ((int)V.shape(1) != W) throw std::runtime_error("cfun lane dim");
+      if (V.shape(0) > (size_t)p.n_cfun_parm)
+        throw std::invalid_argument("cfun param count exceeds n_cfun_parm");
       for (int k = 0; k < (int)V.shape(0); k++)
         for (int i = 0; i < W; i++) p.cfp[k * W + i] = V(k, i);
     });
@@ -1661,14 +1720,24 @@ struct sim {
 
   void set_voi(int si, std::vector<int> v) {
     dispatch([&](auto &s) {
+      if (si < 0 || (size_t)si >= s.sn.size())
+        throw std::out_of_range("bad subnet index in set_voi");
+      const auto &sn = s.sn[si];
       std::vector<voispec> rows;
-      for (int idx : v) rows.push_back({0, idx, 0});
+      rows.reserve(v.size());
+      for (int idx : v) {
+        if (idx < 0 || idx >= sn.n_svar)
+          throw std::out_of_range("voi state variable index out of range");
+        rows.push_back({0, idx, 0});
+      }
       s.set_observed_rows(si, std::move(rows));
     });
   }
 
   void set_voi_specs(int si, std::vector<int> flat) {
     dispatch([&](auto &s) {
+      if (si < 0 || (size_t)si >= s.sn.size())
+        throw std::out_of_range("bad subnet index in set_voi_specs");
       std::vector<voispec> rows;
       for (size_t k = 0; k + 2 < flat.size(); k += 3)
         rows.push_back({flat[k], flat[k + 1], flat[k + 2]});
@@ -1937,37 +2006,11 @@ static nb::dict generic_model_table() {
   return out;
 }
 
-// debug helper: single MPR dfun evaluation (1 node, 1 lane)
-std::vector<float> dbg_mpr_dfun(float r, float V, float c,
-                                nb::ndarray<nb::numpy, float> parr) {
-  float x[2] = {r, V}, dx[2] = {0.f, 0.f};
-  auto P = parr.view<nb::ndim<1>>();
-  float p[6];
-  for (int k = 0; k < 6; k++) p[k] = P(k);
-  float cc[1] = {c};
-  dfun_mpr<1>(dx, x, 0, 0, 1, 1, cc, p, 6, 1);
-  return {dx[0], dx[1]};
-}
-
-// debug helper: full heun step replicating subnet::step_heun (1 node)
-std::vector<float> dbg_mpr_heun(float r, float V, float c,
-                                nb::ndarray<nb::numpy, float> parr,
-                                float dt) {
-  float x[2] = {r, V}, dx[2] = {0.f, 0.f}, xi[2], dxi[2] = {0.f, 0.f};
-  auto P = parr.view<nb::ndim<1>>();
-  float p[6];
-  for (int k = 0; k < 6; k++) p[k] = P(k);
-  float cc[1] = {c};
-  dfun_mpr<1>(dx, x, 0, 0, 1, 1, cc, p, 6, 1);
-  for (int k = 0; k < 2; k++) xi[k] = x[k] + dt * dx[k];
-  xi[0] = xi[0] * (xi[0] > 0.f);
-  dfun_mpr<1>(dxi, xi, 0, 0, 1, 1, cc, p, 6, 1);
-  for (int k = 0; k < 2; k++) x[k] += dt * 0.5f * (dx[k] + dxi[k]);
-  x[0] = x[0] * (x[0] > 0.f);
-  return {x[0], x[1], dx[0], dx[1], dxi[0], dxi[1]};
-}
-
 }  // namespace cph
+
+namespace cph::ir {
+void bind_ir_module(nb::module_ &parent);
+}  // namespace cph::ir
 
 NB_MODULE(_cpp_hybrid, m) {
   m.doc() = "C++ hybrid simulator core (runtime SIMD kernels, no codegen)";
@@ -1975,8 +2018,22 @@ NB_MODULE(_cpp_hybrid, m) {
     cph::cph_generic_fn = reinterpret_cast<cph::cph_generic_fn_t>(
         static_cast<uint64_t>(fn));
   }, nb::arg("fn"));
-  m.def("dbg_mpr_dfun", &cph::dbg_mpr_dfun);
-  m.def("dbg_mpr_heun", &cph::dbg_mpr_heun);
+  m.def("active_isa", &cph::active_isa_name);
+  m.def("cpp_executor_supported", &cph::cpp_executor_supported);
+  m.def("isa_dot_probe",
+        [](nb::ndarray<nb::numpy, const float, nb::c_contig> a,
+           nb::ndarray<nb::numpy, const float, nb::c_contig> b) {
+          if (a.ndim() != 1 || b.ndim() != 1)
+            throw std::invalid_argument(
+                "isa_dot_probe expects 1D float32 arrays");
+          if (a.shape(0) != b.shape(0))
+            throw std::invalid_argument("isa_dot_probe: array length mismatch");
+          if (a.shape(0) > (size_t)std::numeric_limits<int>::max())
+            throw std::invalid_argument("isa_dot_probe: array too large");
+          return cph::isa_dot_probe_dispatch(a.data(), b.data(),
+                                             static_cast<int>(a.shape(0)));
+        },
+        nb::arg("a"), nb::arg("b"));
   m.def("generic_model_table", &cph::generic_model_table);
   m.def("balloon_windkessel_nominal_params",
         &cph::balloon_windkessel_nominal_params);
@@ -2060,4 +2117,6 @@ NB_MODULE(_cpp_hybrid, m) {
       .def("run", &cph::sim::run, nb::arg("nstep"), nb::arg("chunk_size") = 0,
            nb::arg("noise") = nb::none(), nb::arg("stim") = nb::none(),
            nb::arg("need_tavg") = true, nb::arg("need_ctavg") = true);
+
+  cph::ir::bind_ir_module(m);
 }

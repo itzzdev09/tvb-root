@@ -35,10 +35,6 @@ state-space dimensions and physical semantics).  The goals are:
    hybrid network runs through ``Simulator.run()`` without errors, and that
    the output time series are finite.
 
-2. **Numba path** (``NbHybridBackend``): confirm that the JIT-compiled kernel
-   compiles and runs without errors, and that the pure-Python and Numba outputs
-   agree numerically within float32 precision.
-
 Network topology
 ----------------
 * Subnet A — ``MontbrioPazoRoxin``, 8 nodes, ``HeunDeterministic(dt=0.1)``

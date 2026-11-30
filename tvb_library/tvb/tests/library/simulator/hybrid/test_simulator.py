@@ -230,10 +230,9 @@ class TestSimulator(BaseHybridTest):
             with pytest.raises(ImportError, match="_cpp_hybrid"):
                 Simulator(nets=nets, simulation_length=1.0, backend="cpp")
 
-    @pytest.mark.parametrize("backend", ["numba", "cpp"])
-    def test_heterogeneous_vois_compiled_matches_python(self, backend):
+    def test_heterogeneous_vois_compiled_matches_python(self):
         """Heterogeneous VOIs (JansenRit 4 + FHN 2) reassemble block-diagonally."""
-        if backend == "cpp" and not _has_cpp_hybrid():
+        if not _has_cpp_hybrid():
             pytest.skip("_cpp_hybrid extension is not available")
 
         _, _, cortex_py, thalamus_py, _, nets_py = self.setup()
@@ -252,7 +251,7 @@ class TestSimulator(BaseHybridTest):
             nets=nets_be,
             simulation_length=10.0,
             monitors=[TemporalAverage(period=1.0)],
-            backend=backend,
+            backend="cpp",
         )
         sim_be.configure()
         ((t_be, y_be),) = sim_be.run(initial_conditions=[x.copy() for x in ics])
@@ -265,7 +264,9 @@ class TestSimulator(BaseHybridTest):
         np.testing.assert_allclose(y_be, y_py, rtol=1e-3, atol=1e-4)
 
     def test_merged_mode_with_three_mode_fhn_first_subnet(self):
-        """Merged mode with 3-mode FHN as subnet 0 emits 1 mode on numba and cpp."""
+        """Merged mode with 3-mode FHN as subnet 0 emits 1 mode on cpp."""
+        if not _has_cpp_hybrid():
+            pytest.skip("_cpp_hybrid extension is not available")
 
         def _build_merged_nets():
             fhn = Subnetwork(
@@ -332,28 +333,23 @@ class TestSimulator(BaseHybridTest):
         t_ref = np.array(ref_t)
         y_ref = np.array(ref_y)
 
-        backends = ["numba"]
-        if _has_cpp_hybrid():
-            backends.append("cpp")
-        for backend in backends:
-            sim_be = Simulator(
-                nets=_build_merged_nets(),
-                simulation_length=5.0,
-                monitors=[TemporalAverage(period=1.0)],
-                backend=backend,
-            )
-            sim_be.configure()
-            ((t_be, y_be),) = sim_be.run(
-                initial_conditions=[ic_fhn.copy(), ic_jr.copy()]
-            )
-            self.assert_equal((5, 2, 5, 1), y_be.shape)
-            np.testing.assert_allclose(t_be, t_ref, rtol=1e-5, atol=1e-6)
-            np.testing.assert_allclose(y_be, y_ref, rtol=1e-3, atol=1e-4)
+        sim_be = Simulator(
+            nets=_build_merged_nets(),
+            simulation_length=5.0,
+            monitors=[TemporalAverage(period=1.0)],
+            backend="cpp",
+        )
+        sim_be.configure()
+        ((t_be, y_be),) = sim_be.run(
+            initial_conditions=[ic_fhn.copy(), ic_jr.copy()]
+        )
+        self.assert_equal((5, 2, 5, 1), y_be.shape)
+        np.testing.assert_allclose(t_be, t_ref, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(y_be, y_ref, rtol=1e-3, atol=1e-4)
 
-    @pytest.mark.parametrize("backend", ["numba", "cpp"])
-    def test_sim_jrmon_compiled_backends(self, backend):
-        """Per-subnetwork Recorder works on numba and cpp backends and matches python."""
-        if backend == "cpp" and not _has_cpp_hybrid():
+    def test_sim_jrmon_compiled_backends(self):
+        """Per-subnetwork Recorder works on cpp backend and matches python."""
+        if not _has_cpp_hybrid():
             pytest.skip("_cpp_hybrid extension is not available")
 
         _, _, cortex_py, thalamus_py, _, nets_py = self.setup(
@@ -367,7 +363,7 @@ class TestSimulator(BaseHybridTest):
         t_py, y_py = cortex_py.monitors[0].to_arrays()
 
         _, _, cortex_be, _, _, nets_be = self.setup(jrmon=TemporalAverage(period=1.0))
-        sim_be = Simulator(nets=nets_be, simulation_length=10.0, backend=backend)
+        sim_be = Simulator(nets=nets_be, simulation_length=10.0, backend="cpp")
         sim_be.configure()
         xs_be = sim_be.run(initial_conditions=[x.copy() for x in ics])
         self.assert_equal(0, len(xs_be))
@@ -383,10 +379,9 @@ class TestSimulator(BaseHybridTest):
         np.testing.assert_allclose(t_be, t_py, rtol=1e-5, atol=1e-6)
         np.testing.assert_allclose(y_be, y_py, rtol=1e-3, atol=1e-4)
 
-    @pytest.mark.parametrize("backend", ["numba", "cpp"])
-    def test_recorder_afferent_coupling_and_global_monitor(self, backend):
+    def test_recorder_afferent_coupling_and_global_monitor(self):
         """AfferentCouplingTemporalAverage Recorder works alongside global monitors."""
-        if backend == "cpp" and not _has_cpp_hybrid():
+        if not _has_cpp_hybrid():
             pytest.skip("_cpp_hybrid extension is not available")
 
         def _build():
@@ -411,7 +406,7 @@ class TestSimulator(BaseHybridTest):
             nets=nets_be,
             simulation_length=5.0,
             monitors=[TemporalAverage(period=1.0)],
-            backend=backend,
+            backend="cpp",
         )
         sim_be.configure()
         ((tg_be, yg_be),) = sim_be.run(initial_conditions=[x.copy() for x in ics])
@@ -427,7 +422,7 @@ class TestSimulator(BaseHybridTest):
         np.testing.assert_allclose(yc_be, yc_py, rtol=1e-3, atol=1e-4)
 
     def test_multirate_dt_validation_and_run(self):
-        """Multirate dt validates and runs on numba/cpp while python rejects it."""
+        """Multirate dt validates and runs on cpp while python rejects it."""
 
         def _build_multirate(dt_fast=0.01, dt_slow=0.02):
             fast = Subnetwork(
@@ -463,42 +458,37 @@ class TestSimulator(BaseHybridTest):
                 backend="python",
             )
 
+        if not _has_cpp_hybrid():
+            pytest.skip("_cpp_hybrid extension is not available")
+
         with pytest.raises(ValueError, match="integer multiples"):
             Simulator(
                 nets=_build_multirate(0.01, 0.025),
                 simulation_length=0.2,
                 monitors=[Raw()],
-                backend="numba",
+                backend="cpp",
             )
 
-        sim_nb = Simulator(
+        sim_cpp = Simulator(
             nets=_build_multirate(0.01, 0.02),
             simulation_length=0.2,
             monitors=[Raw()],
-            backend="numba",
+            backend="cpp",
         )
-        assert sim_nb._dt0 == pytest.approx(0.01)
-        sim_nb.configure()
-        ((t_nb, y_nb),) = sim_nb.run(random_state=11)
-        self.assert_equal(20, len(t_nb))
-        self.assert_equal((20, 2, 5, 1), y_nb.shape)
+        assert sim_cpp._dt0 == pytest.approx(0.01)
+        sim_cpp.configure()
+        ((t_cpp, y_cpp),) = sim_cpp.run(random_state=11)
+        self.assert_equal(20, len(t_cpp))
+        self.assert_equal((20, 2, 5, 1), y_cpp.shape)
+        assert np.all(np.isfinite(y_cpp))
+        np.testing.assert_allclose(t_cpp, np.arange(1, 21) * 0.01, rtol=1e-6, atol=1e-7)
+        # Slow subnet (nodes 2..4) integrates every 2 master ticks and holds on odd ticks
+        for tt in range(2, 20, 2):
+            np.testing.assert_array_equal(y_cpp[tt, :, 2:, :], y_cpp[tt - 1, :, 2:, :])
 
-        if _has_cpp_hybrid():
-            sim_cpp = Simulator(
-                nets=_build_multirate(0.01, 0.02),
-                simulation_length=0.2,
-                monitors=[Raw()],
-                backend="cpp",
-            )
-            assert sim_cpp._dt0 == pytest.approx(0.01)
-            sim_cpp.configure()
-            ((t_cpp, y_cpp),) = sim_cpp.run(random_state=11)
-            np.testing.assert_array_equal(t_cpp, t_nb)
-            np.testing.assert_allclose(y_cpp, y_nb, rtol=1e-4, atol=1e-5)
-
-    @pytest.mark.parametrize("backend", ["python", "numba", "cpp"])
+    @pytest.mark.parametrize("backend", ["python", "cpp"])
     def test_sim_all_backends(self, backend):
-        """Merged-mode 2-VOI setup runs on python, numba, and cpp with parity."""
+        """Merged-mode 2-VOI setup runs on python and cpp with parity."""
         if backend == "cpp" and not _has_cpp_hybrid():
             pytest.skip("_cpp_hybrid extension is not available")
 
@@ -540,20 +530,24 @@ class TestSimulator(BaseHybridTest):
         np.testing.assert_allclose(y_be, y_py, rtol=1e-3, atol=1e-4)
 
     def test_sim_unmerged_nvois2_compiled_parity(self):
-        """Unmerged 2-VOI setup matches between numba and cpp backends."""
+        """Unmerged 2-VOI setup concatenates nodes on cpp and matches python."""
         if not _has_cpp_hybrid():
             pytest.skip("_cpp_hybrid extension is not available")
 
-        _, _, cortex_nb, thalamus_nb, _, nets_nb = self.setup(nvois=2)
-        ics = _bounded_setup_ics(cortex_nb, thalamus_nb, seed=17)
-        sim_nb = Simulator(
-            nets=nets_nb,
+        _, _, cortex_py, thalamus_py, _, nets_py = self.setup(nvois=2)
+        ics = _bounded_setup_ics(cortex_py, thalamus_py, seed=17)
+        sim_py = Simulator(
+            nets=nets_py,
             simulation_length=10.0,
             monitors=[TemporalAverage(period=1.0)],
-            backend="numba",
+            backend="python",
         )
-        sim_nb.configure()
-        ((t_nb, y_nb),) = sim_nb.run(initial_conditions=[x.copy() for x in ics])
+        sim_py.configure()
+        ((t_py, y_py),) = sim_py.run(initial_conditions=[x.copy() for x in ics])
+        n_ctx = cortex_py.nnodes
+        y_py_concat = np.concatenate(
+            [y_py[:, :2, :n_ctx, :], y_py[:, 2:4, n_ctx:, :]], axis=2
+        )
 
         _, _, _, _, _, nets_cpp = self.setup(nvois=2)
         sim_cpp = Simulator(
@@ -565,12 +559,11 @@ class TestSimulator(BaseHybridTest):
         sim_cpp.configure()
         ((t_cpp, y_cpp),) = sim_cpp.run(initial_conditions=[x.copy() for x in ics])
 
-        self.assert_equal((10, 2, 76, 1), y_nb.shape)
         self.assert_equal((10, 2, 76, 1), y_cpp.shape)
-        assert np.all(np.isfinite(y_nb))
+        assert np.all(np.isfinite(y_py_concat))
         assert np.all(np.isfinite(y_cpp))
-        np.testing.assert_array_equal(t_cpp, t_nb)
-        np.testing.assert_allclose(y_cpp, y_nb, rtol=1e-3, atol=1e-4)
+        np.testing.assert_array_equal(t_cpp, t_py)
+        np.testing.assert_allclose(y_cpp, y_py_concat, rtol=1e-3, atol=1e-4)
 
     def test_linear_model_no_syntax_warning_and_cpp_simulator(self):
         """Linear module compiles without SyntaxWarning and runs across backends."""
@@ -615,7 +608,7 @@ class TestSimulator(BaseHybridTest):
             np.array([[[0.1], [-0.4]]], dtype=np.float64),
         ]
         results = {}
-        backends = ["python", "numba"]
+        backends = ["python"]
         if _has_cpp_hybrid():
             backends.append("cpp")
         for backend in backends:
@@ -734,19 +727,35 @@ class TestSimulator(BaseHybridTest):
             np.array([[[0.1], [0.3], [0.5]], [[-0.8], [-0.4], [-0.2]]], dtype=np.float64),
         ]
 
-        fast_nb, slow_nb, nets_nb = _build()
-        sim_nb = Simulator(
-            nets=nets_nb,
+        # Reference: standalone C++ run without recorders for global monitor,
+        # and standalone C++ run with recorders only (no global monitor).
+        _, _, nets_global_only = _build()
+        for sn in nets_global_only.subnets:
+            sn.monitors = []
+        sim_global_only = Simulator(
+            nets=nets_global_only,
             simulation_length=2.0,
             monitors=[TemporalAverage(period=0.5)],
-            backend="numba",
+            backend="cpp",
         )
-        sim_nb.configure()
-        ((tg_nb, yg_nb),) = sim_nb.run(initial_conditions=[x.copy() for x in ics])
-        nb_recs = [
-            fast_nb.monitors[0].to_arrays(),
-            slow_nb.monitors[0].to_arrays(),
-            slow_nb.monitors[1].to_arrays(),
+        sim_global_only.configure()
+        ((tg_ref, yg_ref),) = sim_global_only.run(
+            initial_conditions=[x.copy() for x in ics]
+        )
+
+        fast_rec_only, slow_rec_only, nets_rec_only = _build()
+        sim_rec_only = Simulator(
+            nets=nets_rec_only,
+            simulation_length=2.0,
+            monitors=[],
+            backend="cpp",
+        )
+        sim_rec_only.configure()
+        sim_rec_only.run(initial_conditions=[x.copy() for x in ics])
+        ref_recs = [
+            fast_rec_only.monitors[0].to_arrays(),
+            slow_rec_only.monitors[0].to_arrays(),
+            slow_rec_only.monitors[1].to_arrays(),
         ]
 
         call_count = 0
@@ -775,11 +784,14 @@ class TestSimulator(BaseHybridTest):
         ]
 
         assert call_count == 1, f"expected 1 run_network call, got {call_count}"
-        np.testing.assert_allclose(tg_cpp, tg_nb, rtol=1e-5, atol=1e-6)
-        np.testing.assert_allclose(yg_cpp, yg_nb, rtol=1e-3, atol=1e-4)
-        for (t_cpp, d_cpp), (t_nb, d_nb) in zip(cpp_recs, nb_recs):
-            np.testing.assert_allclose(t_cpp, t_nb, rtol=1e-5, atol=1e-6)
-            np.testing.assert_allclose(d_cpp, d_nb, rtol=1e-3, atol=1e-4)
+        np.testing.assert_allclose(tg_cpp, tg_ref, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(yg_cpp, yg_ref, rtol=1e-5, atol=1e-6)
+        # Fast subnet (k=1) recorder matches fast nodes of global TemporalAverage
+        np.testing.assert_allclose(cpp_recs[0][1], yg_cpp[:, :, :2, :], rtol=1e-5, atol=1e-6)
+        for (t_cpp, d_cpp), (t_ref, d_ref) in zip(cpp_recs, ref_recs):
+            assert np.all(np.isfinite(d_cpp))
+            np.testing.assert_allclose(t_cpp, t_ref, rtol=1e-5, atol=1e-6)
+            np.testing.assert_allclose(d_cpp, d_ref, rtol=1e-5, atol=1e-6)
 
     def test_cpp_simulator_monitors_and_deco_balanced_parity(self):
         """DecoBalancedExcInh monitor value parity, with native midpoint timing."""
@@ -819,8 +831,8 @@ class TestSimulator(BaseHybridTest):
             np.array([[[0.12], [0.18]], [[0.04], [0.07]]], dtype=np.float64),
         ]
 
-        # Compare the compiled temporal and BOLD streams to the Python route.
-        # Global and spatial values below are compared between compiled routes.
+        sa_weights = np.array([[0.5, 0.5, 0.0, 0.0], [0.0, 0.0, 0.5, 0.5]])
+
         def _make_py_monitors():
             return [TemporalAverage(period=1.0), Bold(period=1.0)]
 
@@ -835,7 +847,7 @@ class TestSimulator(BaseHybridTest):
 
         def _make_all_monitors():
             sa = SpatialAverage(period=1.0, spatial_mask=np.array([0, 0, 1, 1]))
-            sa.spatial_mean = np.array([[0.5, 0.5, 0.0, 0.0], [0.0, 0.0, 0.5, 0.5]])
+            sa.spatial_mean = sa_weights.copy()
             return [
                 TemporalAverage(period=1.0),
                 GlobalAverage(period=1.0),
@@ -843,33 +855,36 @@ class TestSimulator(BaseHybridTest):
                 Bold(period=1.0),
             ]
 
-        outputs = {}
-        for backend in ("numba", "cpp"):
-            sim = Simulator(
-                nets=_build(),
-                simulation_length=6.0,
-                monitors=_make_all_monitors(),
-                backend=backend,
-            )
-            sim.configure()
-            outputs[backend] = sim.run(initial_conditions=[x.copy() for x in ics])
+        sim = Simulator(
+            nets=_build(),
+            simulation_length=6.0,
+            monitors=_make_all_monitors(),
+            backend="cpp",
+        )
+        sim.configure()
+        cpp_out = sim.run(initial_conditions=[x.copy() for x in ics])
+        assert len(cpp_out) == 4
 
         # TemporalAverage (idx 0) and Bold (idx 3) match Python directly
-        for idx, py_pair in zip((0, 3), py_out):
-            t_py, y_py = py_pair
-            for backend in ("numba", "cpp"):
-                t_be, y_be = outputs[backend][idx]
-                assert np.all(np.isfinite(y_be))
-                np.testing.assert_allclose(t_be, t_py, rtol=1e-5, atol=1e-6)
-                np.testing.assert_allclose(y_be, y_py, rtol=1e-3, atol=1e-4)
+        for idx, (t_py, y_py) in zip((0, 3), py_out):
+            t_be, y_be = cpp_out[idx]
+            assert np.all(np.isfinite(y_be))
+            np.testing.assert_allclose(t_be, t_py, rtol=1e-5, atol=1e-6)
+            np.testing.assert_allclose(y_be, y_py, rtol=1e-3, atol=1e-4)
 
-        nb_out = outputs["numba"]
-        cpp_out = outputs["cpp"]
-        assert len(cpp_out) == len(nb_out)
-        for idx, ((t_cpp, y_cpp), (t_nb, y_nb)) in enumerate(zip(cpp_out, nb_out)):
-            assert np.all(np.isfinite(y_cpp))
-            # Global/Spatial use complete-window midpoints in C++, not the
-            # historical Numba centre of sampled post-update ticks.
-            reference = 0.5 + np.arange(6) if idx in (1, 2) else t_nb
-            np.testing.assert_allclose(t_cpp, reference, rtol=1e-5, atol=1e-6)
-            np.testing.assert_allclose(y_cpp, y_nb, rtol=1e-3, atol=1e-4)
+        # GlobalAverage (idx 1) and SpatialAverage (idx 2) are exact linear
+        # reductions of the Python TemporalAverage trajectory, stamped at midpoints.
+        _, y_py_tavg = py_out[0]
+        expected_times = 0.5 + np.arange(6)
+        t_ga, y_ga = cpp_out[1]
+        assert np.all(np.isfinite(y_ga))
+        np.testing.assert_allclose(t_ga, expected_times, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(
+            y_ga, y_py_tavg.mean(axis=2, keepdims=True), rtol=1e-3, atol=1e-4
+        )
+        t_sa, y_sa = cpp_out[2]
+        assert np.all(np.isfinite(y_sa))
+        np.testing.assert_allclose(t_sa, expected_times, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(
+            y_sa, np.einsum("an,tvnm->tvam", sa_weights, y_py_tavg), rtol=1e-3, atol=1e-4
+        )

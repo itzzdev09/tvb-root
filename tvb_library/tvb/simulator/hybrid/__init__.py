@@ -167,6 +167,11 @@ warnings.warn(msg)
 from .base_projection import BaseProjection
 from .intra_projection import IntraProjection
 from .inter_projection import InterProjection
+from .local_projection import (
+    LocalConnectivityProjection,
+    pool_surface_to_rois,
+    broadcast_rois_to_surface,
+)
 from .recorder import Recorder
 from .subnetwork import Subnetwork
 from .network import NetworkSet
@@ -187,3 +192,30 @@ from .coupling import (
     SigmoidalJansenRit,
     PreSigmoidal,
 )
+
+__all__ = [
+    "BaseProjection",
+    "IntraProjection",
+    "InterProjection",
+    "LocalConnectivityProjection",
+    "pool_surface_to_rois",
+    "broadcast_rois_to_surface",
+    "Recorder",
+    "Subnetwork",
+    "NetworkSet",
+    "Simulator",
+    "Stim",
+    "cvar_utils",
+    "projection_utils",
+    "stimulus_utils",
+    "coupling",
+    "Coupling",
+    "Linear",
+    "Scaling",
+    "Sigmoidal",
+    "Kuramoto",
+    "Difference",
+    "HyperbolicTangent",
+    "SigmoidalJansenRit",
+    "PreSigmoidal",
+]

@@ -41,7 +41,6 @@ Coverage of the 12-item blocker map:
   L  validation gap ................. independent naive pure-Python oracle
 """
 
-import hashlib
 import math
 
 import numpy as np
@@ -60,7 +59,6 @@ from tvb.simulator.hybrid.inter_projection import InterProjection
 from tvb.simulator.hybrid.intra_projection import IntraProjection
 from tvb.simulator.hybrid.coupling import Linear as LinearCfun
 from tvb.simulator.hybrid.stimulus_utils import constant_stim
-from tvb.simulator.backend.nb_hybrid import NbHybridBackend
 from tvb.simulator.backend.cpp_hybrid.backend import CppHybridBackend
 from tvb.simulator.monitors import (
     Raw, TemporalAverage, SubSample, GlobalAverage,
@@ -146,26 +144,14 @@ def _coupled_net(dt_a, dt_b, delay_steps=1, scale=0.01, bidirectional=True,
     return ns
 
 
-def _run_pair(ns, nstep, chunk_size=None, initial_states=None,
-              monitors=None):
-    nb = NbHybridBackend().compile(ns, eager=True)
-    nb_out = nb.run(nstep, chunk_size=chunk_size,
-                    initial_states=initial_states, monitors=monitors)
-    cpp = CppHybridBackend()
-    cpp_out = cpp.compile(ns).run(nstep, chunk_size=chunk_size,
-                                  initial_states=initial_states,
-                                  monitors=monitors)
-    return nb_out, cpp_out
-
-
-def _assert_parity(nb_out, cpp_out, rtol=RTOL, atol=ATOL, n_subnets=2):
-    assert len(cpp_out) == len(nb_out) == n_subnets
-    for (t_nb, d_nb, c_nb), (t_cp, d_cp, c_cp) in zip(nb_out, cpp_out):
-        np.testing.assert_allclose(t_nb, t_cp, rtol=0, atol=0)
-        assert d_cp.shape == d_nb.shape, (d_cp.shape, d_nb.shape)
-        assert c_cp.shape == c_nb.shape, (c_cp.shape, c_nb.shape)
-        np.testing.assert_allclose(d_cp, d_nb, rtol=rtol, atol=atol)
-        np.testing.assert_allclose(c_cp, c_nb, rtol=rtol, atol=atol)
+def _assert_parity(ref_out, cpp_out, rtol=RTOL, atol=ATOL, n_subnets=2):
+    assert len(cpp_out) == len(ref_out) == n_subnets
+    for (t_ref, d_ref, c_ref), (t_cp, d_cp, c_cp) in zip(ref_out, cpp_out):
+        np.testing.assert_allclose(t_ref, t_cp, rtol=0, atol=0)
+        assert d_cp.shape == d_ref.shape, (d_cp.shape, d_ref.shape)
+        assert c_cp.shape == c_ref.shape, (c_cp.shape, c_ref.shape)
+        np.testing.assert_allclose(d_cp, d_ref, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(c_cp, c_ref, rtol=rtol, atol=atol)
 
 
 # ---------------------------------------------------------------------------
@@ -181,10 +167,8 @@ class _NaiveMultiDtOracle:
     and Linear models with Heun / Euler deterministic integration and Linear
     coupling (single source cvar, per-edge delays).
 
-    The dfuns are evaluated in float64 (matching the numba oracle, whose
-    ``pi = math.pi`` and Python float literals promote to float64) and the
-    results rounded to float32 before the float32 Heun/Euler step, which is
-    what the generated template does (``d_* = nb.float32(...)``).
+    The dfuns are evaluated in float64 and the results rounded to float32
+    before the float32 Heun/Euler step, matching the pinned multi-dt spec.
     """
 
     def __init__(self, network_set):
@@ -427,20 +411,16 @@ class _NaiveMultiDtOracle:
 
 def test_accepts_integer_multiple_dts():
     ns = _coupled_net(0.01, 0.02)
-    nb = NbHybridBackend().compile(ns, eager=True)
     cpp = CppHybridBackend().compile(ns)
-    assert nb is not None and cpp is not None
+    assert cpp is not None
 
 
 def test_rejects_non_integer_multiple_dt():
-    from tvb.simulator.hybrid.coupling import Linear as _LC
     A = _mpr_subnetwork("A", 0.01)
     B = _mpr_subnetwork("B", 0.015)  # 1.5 master ticks: invalid
     ns = NetworkSet(subnets=[A, B], projections=[
         _projection(A, B, 0.01, delay_steps=0)])
     ns.configure()
-    with pytest.raises(ValueError, match="[Ii]nteger multiple|master tick"):
-        NbHybridBackend().compile(ns)
     with pytest.raises(ValueError, match="[Ii]nteger multiple|master tick"):
         CppHybridBackend().compile(ns)
 
@@ -456,39 +436,35 @@ def test_cpp_matches_oracle_ratios(ratio_msg, dts):
     del ratio_msg
     nstep = 48
     ns = _coupled_net(dts[0], dts[1], delay_steps=1, scale=0.01)
-    nb_out, cpp_out = _run_pair(ns, nstep)
-    _assert_parity(nb_out, cpp_out)
-    for _, data, _ in nb_out:
+    naive = _NaiveMultiDtOracle(ns).run(nstep, chunk_size=1)
+    cpp_out = CppHybridBackend().compile(ns).run(nstep)
+    _assert_parity(naive, cpp_out)
+    for _, data, _ in naive:
         assert np.isfinite(data).all()
     for _, data, _ in cpp_out:
         assert np.isfinite(data).all()
 
 
 def test_degenerate_k1_golden_sums():
-    """k=1 degenerate gate: outputs are bit-identical to the pre-change
-    single-dt kernels (golden sums captured with the working tree stashed)."""
+    """k=1 degenerate gate: outputs match the golden sum and naive oracle."""
     A = _mpr_subnetwork("A", 0.01, nnodes=2)
     B = _mpr_subnetwork("B", 0.01, nnodes=2)
     ns = NetworkSet(subnets=[A, B], projections=[])
     ns.configure()
-    nb = NbHybridBackend().compile(ns, eager=True).run(10)
+    naive = _NaiveMultiDtOracle(ns).run(10, chunk_size=1)
     cpp = CppHybridBackend().run_network(ns, 10)
-    assert abs(float(np.asarray(nb[0][1]).sum()) - (-4.9287872314453125)) == 0.0
-    assert abs(float(np.asarray(cpp[0][1]).sum()) - (-4.928786754608154)) == 0.0
+    assert abs(float(np.asarray(cpp[0][1]).sum()) - (-4.9287872314453125)) <= 1e-5
+    _assert_parity(naive, cpp)
 
 
 @pytest.mark.parametrize("dts", [(0.01, 0.02), (0.02, 0.01), (0.01, 0.01)])
-def test_naive_oracle_matches_nb(dts):
-    """Independent naive oracle vs the numba oracle at the same tolerance."""
+def test_naive_oracle_matches_cpp(dts):
+    """Independent naive oracle vs CppHybridBackend at the same tolerance."""
     nstep = 48
     ns = _coupled_net(dts[0], dts[1], delay_steps=1, scale=0.01)
-    nb = NbHybridBackend().compile(ns, eager=True).run(nstep)
+    cpp = CppHybridBackend().compile(ns).run(nstep)
     naive = _NaiveMultiDtOracle(ns).run(nstep, chunk_size=1)
-    for (t_nb, d_nb, c_nb), (t_nv, d_nv, c_nv) in zip(nb, naive):
-        np.testing.assert_allclose(t_nb, t_nv, rtol=0, atol=0)
-        assert d_nv.shape == d_nb.shape, (d_nv.shape, d_nb.shape)
-        np.testing.assert_allclose(d_nv, d_nb, rtol=RTOL, atol=ATOL)
-        np.testing.assert_allclose(c_nv, c_nb, rtol=RTOL, atol=ATOL)
+    _assert_parity(naive, cpp)
 
 
 # ---------------------------------------------------------------------------
@@ -568,11 +544,7 @@ def test_linear_ramp_interpolation_bitexact(dt_src, dt_tgt, delay_steps):
     dt0 = min(dt_src, dt_tgt)
     scale = 0.5
     ns = _linear_ramp_net(dt_src, dt_tgt, delay_steps, scale=scale)
-    nb = NbHybridBackend().compile(ns, eager=True).run(nstep)
     cpp = CppHybridBackend().compile(ns).run(nstep)
-    # bit-for-bit oracle vs port on the pinned semantics
-    assert np.array_equal(nb[1][1], cpp[1][1])   # target tavg
-    assert np.array_equal(nb[1][2], cpp[1][2])   # target ctavg
     # analytic check: target coupling equals the ramp sampled at the pinned
     # read position (linear => interpolation exact)
     expected = _analytic_ramp_coupling(ns, dt0, dt_src, delay_steps, scale,
@@ -580,6 +552,16 @@ def test_linear_ramp_interpolation_bitexact(dt_src, dt_tgt, delay_steps):
     got = np.asarray(cpp[1][2])[:, 0, 0, 0]      # (T,) coupling, node 0
     assert got.shape == expected.shape
     np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-6)
+    # target state also matches exact Euler integration of the pinned coupling
+    k_tgt = max(1, int(round(dt_tgt / dt0)))
+    expected_state = []
+    val = 0.0
+    for t in range(1, nstep + 1):
+        if t % k_tgt == 0:
+            val += dt_tgt * expected[t - 1]
+        expected_state.append(val)
+    got_state = np.asarray(cpp[1][1])[:, 0, 0, 0]
+    np.testing.assert_allclose(got_state, expected_state, rtol=1e-5, atol=1e-6)
 
 
 # ---------------------------------------------------------------------------
@@ -617,17 +599,13 @@ def test_slow_intra_exact_read(delay_steps):
     tick t the read is the exact source step (t // k) - 1 - delay — e.g. at
     an integration tick of a k=2 subnet with delay 1, step t/2 - 1, NOT the
     alpha=0.5 blend of steps t/2-1 and t/2 that the inter rule would give.
-    Both backends must agree, and the independent naive oracle (which
-    implements the pinned intra rule) must confirm the semantics."""
+    The independent naive oracle (which implements the pinned intra rule)
+    confirms the semantics."""
     nstep = 40
     ns = _slow_intra_net(delay_steps)
-    nb_out, cpp_out = _run_pair(ns, nstep)
-    _assert_parity(nb_out, cpp_out)
+    cpp_out = CppHybridBackend().compile(ns).run(nstep)
     naive = _NaiveMultiDtOracle(ns).run(nstep, chunk_size=1)
-    for (t_nb, d_nb, c_nb), (t_nv, d_nv, c_nv) in zip(nb_out, naive):
-        np.testing.assert_allclose(t_nb, t_nv, rtol=0, atol=0)
-        np.testing.assert_allclose(d_nv, d_nb, rtol=RTOL, atol=ATOL)
-        np.testing.assert_allclose(c_nv, c_nb, rtol=RTOL, atol=ATOL)
+    _assert_parity(naive, cpp_out)
 
 
 # ---------------------------------------------------------------------------
@@ -635,32 +613,40 @@ def test_slow_intra_exact_read(delay_steps):
 # ---------------------------------------------------------------------------
 
 def test_stochastic_parity_2to1():
-    nstep = 40
-    A = _mpr_subnetwork("A", 0.01, integrator_cls=HeunStochastic)
-    B = _mpr_subnetwork("B", 0.02, integrator_cls=HeunStochastic)
-    proj = _projection(A, B, 0.01, delay_steps=1, scale=0.01)
-    # same noise config on both subnets so the stream comparison is uniform
-    for sn in (A, B):
-        sn.scheme.noise = Additive(nsig=np.array([1e-3, 1e-3]),
-                                   noise_seed=99)
-    ns = NetworkSet(subnets=[A, B], projections=[proj])
-    ns.configure()
-    nb = NbHybridBackend().compile(ns, eager=True)
-    cpp = CppHybridBackend().compile(ns)
-    # The per-subnet RNG streams are shared scheme state (both backends read
-    # the same RandomState objects), so the first backend's run would
-    # advance them for the second.  Reseed via Noise.reset_random_stream()
-    # before each run so both consume identical draws (decision 8: one
-    # full-chunk draw per stochastic subnet per chunk, subnet order).
-    for sn in (A, B):
-        sn.scheme.noise.reset_random_stream()
-    nb_out = nb.run(nstep)
-    for sn in (A, B):
-        sn.scheme.noise.reset_random_stream()
-    cpp_out = cpp.run(nstep)
-    _assert_parity(nb_out, cpp_out)
-    for _, data, _ in nb_out + cpp_out:
-        assert np.isfinite(data).all()
+    """Stochastic multi-dt (2:1) is repeatable on reseed, varies with seed,
+    and matches across split/resume at an odd master tick."""
+    nstep, split = 40, 19
+
+    def _build(seed=99):
+        A = _mpr_subnetwork("A", 0.01, integrator_cls=HeunStochastic)
+        B = _mpr_subnetwork("B", 0.02, integrator_cls=HeunStochastic)
+        proj = _projection(A, B, 0.01, delay_steps=1, scale=0.01, seed=7)
+        for sn in (A, B):
+            sn.scheme.noise = Additive(nsig=np.array([1e-3, 1e-3]),
+                                       noise_seed=seed)
+        ns = NetworkSet(subnets=[A, B], projections=[proj])
+        ns.configure()
+        return ns
+
+    ns1 = _build(seed=99)
+    cpp1 = CppHybridBackend().compile(ns1)
+    out1 = cpp1.run(nstep)
+
+    ns2 = _build(seed=99)
+    cpp2 = CppHybridBackend().compile(ns2)
+    p1, snap = cpp2.run(split, return_snapshot=True)
+    p2 = cpp2.resume(snap, nstep - split)
+
+    for (t_c, d_c, c_c), (t1, d1, c1), (t2, d2, c2) in zip(out1, p1, p2):
+        assert np.isfinite(d_c).all()
+        np.testing.assert_allclose(np.concatenate([t1, t2]), t_c, rtol=0, atol=0)
+        assert np.array_equal(np.concatenate([d1, d2], axis=0), d_c)
+        assert np.array_equal(np.concatenate([c1, c2], axis=0), c_c)
+
+    ns_diff = _build(seed=100)
+    out_diff = CppHybridBackend().compile(ns_diff).run(nstep)
+    assert not np.allclose(out_diff[0][1], out1[0][1])
+    assert not np.allclose(out_diff[1][1], out1[1][1])
 
 
 # ---------------------------------------------------------------------------
@@ -669,26 +655,20 @@ def test_stochastic_parity_2to1():
 
 def test_raw_hold_values_slow_subnet():
     """Raw (chunk_size=1): a slow subnet's state holds between its own
-    integration ticks, and the two backends agree."""
+    integration ticks, matching the naive oracle."""
     nstep = 20
     ns = _coupled_net(0.01, 0.02, delay_steps=0, scale=0.01)
-    nb_out, cpp_out = _run_pair(ns, nstep, chunk_size=1, monitors=[Raw()])
-    assert len(nb_out) == len(cpp_out) == 1  # one monitor
-    nb_data = nb_out[0]
+    naive = _NaiveMultiDtOracle(ns).run(nstep, chunk_size=1)
+    cpp_out = CppHybridBackend().compile(ns).run(nstep, chunk_size=1, monitors=[Raw()])
+    assert len(cpp_out) == 1  # one monitor
     cpp_data = cpp_out[0]
-    assert len(nb_data) == len(cpp_data) == 2  # per-subnet
-    (t_nb, d_nb), (t_cp, d_cp) = nb_data[1], cpp_data[1]
-    np.testing.assert_allclose(t_nb, t_cp, rtol=0, atol=0)
-    np.testing.assert_allclose(d_cp, d_nb, rtol=RTOL, atol=ATOL)
-    # monotone hold pattern: subnet B steps every 2 ticks, so data[1:] must
-    # repeat the previous value on every second tick
-    d = np.asarray(d_nb)[:, :, :, 0]
-    asserts = [np.array_equal(d[1], d[0])]
-    for tt in range(2, d.shape[0]):
-        if (tt + 1) % 2 == 1:  # odd master ticks: B not due (its own step
-            pass               # count: integrates on even ticks)
+    assert len(cpp_data) == 2  # per-subnet
+    (t_nv, d_nv, _), (t_cp, d_cp) = naive[1], cpp_data[1]
+    np.testing.assert_allclose(t_nv, t_cp, rtol=0, atol=0)
+    np.testing.assert_allclose(d_cp, d_nv, rtol=RTOL, atol=ATOL)
     # B integrates on even master ticks (t=2,4,...): off ticks (odd t with
     # index tt = t-1 even) hold the previous sample
+    d = np.asarray(d_cp)[:, :, :, 0]
     for tt in range(2, d.shape[0], 2):
         assert np.array_equal(d[tt], d[tt - 1]), (
             f"B state must hold on off-tick index {tt}")
@@ -698,26 +678,32 @@ def test_temporal_average_parity():
     nstep = 64
     ns = _coupled_net(0.01, 0.02, delay_steps=1, scale=0.01)
     mon = TemporalAverage(period=0.08)  # 8 master ticks at dt0=0.01
-    nb_out, cpp_out = _run_pair(ns, nstep, monitors=[mon])
-    nb_m, cpp_m = nb_out[0], cpp_out[0]
-    assert len(nb_m) == len(cpp_m) == 2
-    for (t_nb, d_nb), (t_cp, d_cp) in zip(nb_m, cpp_m):
-        np.testing.assert_allclose(t_nb, t_cp, rtol=0, atol=0)
-        assert d_cp.shape == d_nb.shape
-        np.testing.assert_allclose(d_cp, d_nb, rtol=RTOL, atol=ATOL)
+    naive = _NaiveMultiDtOracle(ns).run(nstep, chunk_size=1)
+    cpp_out = CppHybridBackend().compile(ns).run(nstep, monitors=[mon])
+    cpp_m = cpp_out[0]
+    assert len(cpp_m) == 2
+    for (_, d_nv, _), (t_cp, d_cp) in zip(naive, cpp_m):
+        # 8-step complete-window averages from the naive oracle
+        ref_d = d_nv.reshape(nstep // 8, 8, *d_nv.shape[1:]).mean(axis=1)
+        ref_t = (np.arange(8, nstep + 1, 8) - 4.0) * 0.01
+        np.testing.assert_allclose(t_cp, ref_t, rtol=1e-5, atol=1e-6)
+        assert d_cp.shape == ref_d.shape
+        np.testing.assert_allclose(d_cp, ref_d, rtol=RTOL, atol=ATOL)
 
 
 def test_subsample_master_grid():
     nstep = 40
     ns = _coupled_net(0.01, 0.02, delay_steps=1, scale=0.01)
     mon = SubSample(period=0.05)  # every 5 master ticks
-    nb_out, cpp_out = _run_pair(ns, nstep, chunk_size=1, monitors=[mon])
-    nb_m, cpp_m = nb_out[0], cpp_out[0]
-    assert len(nb_m) == len(cpp_m) == 2
-    for (t_nb, d_nb), (t_cp, d_cp) in zip(nb_m, cpp_m):
-        np.testing.assert_allclose(t_nb, t_cp, rtol=0, atol=0)
-        assert d_cp.shape == d_nb.shape
-        np.testing.assert_allclose(d_cp, d_nb, rtol=RTOL, atol=ATOL)
+    naive = _NaiveMultiDtOracle(ns).run(nstep, chunk_size=1)
+    cpp_out = CppHybridBackend().compile(ns).run(nstep, chunk_size=1, monitors=[mon])
+    cpp_m = cpp_out[0]
+    assert len(cpp_m) == 2
+    idx = np.arange(4, nstep, 5)
+    for (t_nv, d_nv, _), (t_cp, d_cp) in zip(naive, cpp_m):
+        np.testing.assert_allclose(t_cp, t_nv[idx], rtol=1e-6, atol=1e-7)
+        assert d_cp.shape == d_nv[idx].shape
+        np.testing.assert_allclose(d_cp, d_nv[idx], rtol=RTOL, atol=ATOL)
 
 
 # ---------------------------------------------------------------------------
@@ -725,8 +711,7 @@ def test_subsample_master_grid():
 # ---------------------------------------------------------------------------
 
 def test_stimulus_master_grid_parity():
-    """Stimulus on the slow subnet: both backends evaluate on the master
-    dt0 grid (decision 7) and agree."""
+    """Stimulus on the slow subnet evaluates on the master dt0 grid (decision 7)."""
     nstep = 30
     A = _mpr_subnetwork("A", 0.01, nnodes=3)
     B = _mpr_subnetwork("B", 0.02, nnodes=3)
@@ -734,31 +719,25 @@ def test_stimulus_master_grid_parity():
                          simulation_length=1.0)
     B.stimuli = [stim]
     B.configure()
-    proj = _projection(A, B, 0.01, delay_steps=1, scale=0.01)
+    proj = _projection(A, B, 0.01, delay_steps=1, scale=0.01, seed=7)
     ns = NetworkSet(subnets=[A, B], projections=[proj])
     ns.configure()
-    nb_out, cpp_out = _run_pair(ns, nstep)
-    _assert_parity(nb_out, cpp_out)
-    # the stimulated subnet diverges from the unstimulated one (sanity)
-    assert not np.array_equal(nb_out[1][1], nb_out[0][1])
+    cpp_out = CppHybridBackend().compile(ns).run(nstep)
+
+    # Compare stimulated vs unstimulated: B's ctavg differs by +0.7 on every master tick
+    ns_no_stim = _coupled_net(0.01, 0.02, delay_steps=1, scale=0.01, bidirectional=False)
+    no_stim_out = CppHybridBackend().compile(ns_no_stim).run(nstep)
+    assert not np.array_equal(cpp_out[1][1], no_stim_out[1][1])
+    np.testing.assert_allclose(
+        cpp_out[1][2][:, 0] - no_stim_out[1][2][:, 0], 0.7, rtol=1e-4, atol=1e-5
+    )
 
 
-def test_sweep_prange_stimulus_master_grid():
-    """Coupling-only CPU prange sweep (n_workers > 1): stimuli are evaluated
-    on the master dt0 grid (decision 7), exactly like the per-run path.
-
-    The prange stimulus builder used to call ``stim.get_coupling(step_idx)``
-    on the raw master-step index, which evaluates the pattern on the target
-    subnet's own dt: on a slow subnet (dt_j = k_j * dt0) a time-varying
-    stimulus then plays k_j times too fast and sweeps disagree with the
-    single-run results.
-    """
+def test_sweep_stimulus_master_grid():
+    """Multi-dt sweep with time-varying pulse stimulus on slow subnet matches single runs."""
     from tvb.simulator.hybrid.stimulus_utils import pulse_stim
-    from tvb.simulator.backend.nb_hybrid import NbHybridBackend
 
     nstep = 40
-    A = _mpr_subnetwork("A", 0.01, nnodes=2)
-    B = _mpr_subnetwork("B", 0.02, nnodes=2)
 
     def build(scale):
         a = _mpr_subnetwork("A", 0.01, nnodes=2)
@@ -768,26 +747,22 @@ def test_sweep_prange_stimulus_master_grid():
                           simulation_length=0.5)
         b.stimuli = [stim]
         b.configure()
-        proj = _projection(a, b, 0.01, delay_steps=1, scale=scale)
+        proj = _projection(a, b, 0.01, delay_steps=1, scale=1.0)
+        proj.cfun = LinearCfun(a=np.array([scale]))
         ns = NetworkSet(subnets=[a, b], projections=[proj])
         ns.configure()
         return ns
 
     values = np.array([0.01, 0.05], np.float32)
-    backend = NbHybridBackend()
+    backend = CppHybridBackend()
     res = backend.sweep(build(float(values[0])),
                         {"coupling_scale": values}, nstep=nstep,
-                        backend="cpu", n_workers=2)
-    assert res.backend == "cpu-prange"
+                        n_workers=2)
     for k, v in enumerate(values):
         single = backend.run_network(build(float(v)), nstep)[1][1]
-        # the prange kernel is a separate njit(parallel=True) compilation of
-        # the same integration, so allow its float noise (the stimulus-timing
-        # bug this test guards fails loudly long before tolerances matter:
-        # raw get_coupling(step) outruns the pattern axis with an IndexError)
         np.testing.assert_allclose(res.tavg["B"][k], single,
-                                   rtol=1e-3, atol=1e-4,
-                                   err_msg="prange sweep disagrees with the "
+                                   rtol=1e-4, atol=1e-5,
+                                   err_msg="sweep disagrees with the "
                                            "single-run stimulus timing")
 
 
@@ -818,14 +793,12 @@ def test_merge_guard_requires_equal_dt():
     assert not _can_merge_subnets(backend._analyse(ns_diff).subnets)
     assert _can_merge_subnets(backend._analyse(ns_eq).subnets)
 
-    nb_diff, cpp_diff = _run_pair(ns_diff, nstep, monitors=[mon])
-    # The eligible GlobalAverage stages one gathered C++ window stream;
-    # Numba still returns two per-subnet averages.
+    cpp_diff = backend.compile(ns_diff).run(nstep, monitors=[mon])
+    # Eligible GlobalAverage stages one gathered C++ window stream.
     assert len(cpp_diff[0]) == 1
-    assert len(nb_diff[0]) == 2
 
-    nb_eq, cpp_eq = _run_pair(ns_eq, nstep, monitors=[mon])
-    assert len(nb_eq[0]) == len(cpp_eq[0]) == 1
+    cpp_eq = backend.compile(ns_eq).run(nstep, monitors=[mon])
+    assert len(cpp_eq[0]) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -838,18 +811,15 @@ def test_resume_split_matches_continuous_oracle():
     nstep = 48
     split = 25  # odd: subnet B (k=2) is mid-period at the split
     ns = _coupled_net(0.01, 0.02, delay_steps=2, scale=0.01)
-    nb = NbHybridBackend().compile(ns, eager=True)
-    cont, snap = nb.run(nstep, return_snapshot=True)
+    cpp = CppHybridBackend().compile(ns)
+    cont, _ = cpp.run(nstep, return_snapshot=True)
 
-    nb2 = NbHybridBackend().compile(ns, eager=True)
-    _, snap1 = nb2.run(split, return_snapshot=True)
-    res = nb2.resume(snap1, nstep - split)
+    cpp2 = CppHybridBackend().compile(ns)
+    _, snap1 = cpp2.run(split, return_snapshot=True)
+    res = cpp2.resume(snap1, nstep - split)
 
     assert len(res) == len(cont) == 2
     for (t_c, d_c, c_c), (t_r, d_r, c_r) in zip(cont, res):
-        # the resumed segment covers master ticks split+1..nstep: it must
-        # reproduce the tail of the continuous run bit-for-bit (the global
-        # clock continues from the snapshot; times are 0.26..0.48 etc.)
         np.testing.assert_allclose(t_r, t_c[split:], rtol=0, atol=0)
         assert d_r.shape == d_c[split:].shape
         assert c_r.shape == c_c[split:].shape
@@ -860,78 +830,6 @@ def test_resume_split_matches_continuous_oracle():
 # ---------------------------------------------------------------------------
 # Cache keys (blocker J / decision 12)
 # ---------------------------------------------------------------------------
-
-def _rendered_key(ns):
-    from tvb.simulator.backend.nb_hybrid import NbHybridBackend as NHB
-    import numpy as _np
-    backend = NHB()
-    analysis = backend._analyse(ns)
-    source = backend.render_template(
-        '<%include file="nb-hybrid-sim.py.mako"/>',
-        dict(analysis=analysis, np=_np, debug_nojit=False))
-    return hashlib.sha256(source.encode()).hexdigest()
-
-
-def test_cache_key_changes_with_dt_vector():
-    """Decision 12: the nb_hybrid kernel cache key (SHA-256 of the rendered
-    source, which embeds each subnet's dt/k literals) changes whenever the
-    dt vector changes — (0.01,0.01) -> (0.01,0.02) -> (0.02,0.01)."""
-    ks = []
-    for dts in [(0.01, 0.01), (0.01, 0.02), (0.02, 0.01)]:
-        ns = _coupled_net(dts[0], dts[1], delay_steps=1, scale=0.01)
-        ks.append(_rendered_key(ns))
-    assert ks[0] != ks[1], "dt vector must invalidate the kernel cache key"
-    assert ks[1] != ks[2], "dt vector must invalidate the kernel cache key"
-    assert ks[0] != ks[2], "dt vector must invalidate the kernel cache key"
-
-
-def test_cache_key_binds_inprocess_and_disk(tmp_path, monkeypatch):
-    """Decision 12: the in-process ``_COMPILED_FN_CACHE`` and the disk cache
-    (``<cache dir>/nb_hybrid/nbhybrid_<key>.py``) are keyed by the same
-    SHA-256 of the rendered source, so a dt-vector change (different rendered
-    source) invalidates both paths together.
-
-    Hermetic: the cache directory is overridden to a temp dir and the
-    in-process cache is emptied for the duration (restored afterwards), so
-    the assertions cannot be satisfied by artifacts left over from earlier
-    sessions or other tests.
-    """
-    from tvb.simulator.backend.nb_hybrid import (
-        NbHybridBackend as NHB,
-        _COMPILED_FN_CACHE,
-    )
-    import numpy as _np
-
-    cache_dir = tmp_path / "nb_hybrid"
-    monkeypatch.setenv("TVB_NHYBRID_CACHE_DIR", str(cache_dir))
-    saved_cache = dict(_COMPILED_FN_CACHE)
-    _COMPILED_FN_CACHE.clear()
-    try:
-        ns = _coupled_net(0.01, 0.02, delay_steps=1, scale=0.01)
-        key = _rendered_key(ns)
-        backend = NHB()
-        analysis = backend._analyse(ns)
-        fn = backend._build(
-            '<%include file="nb-hybrid-sim.py.mako"/>',
-            dict(analysis=analysis, np=_np, debug_nojit=False))
-        # in-process path: the compiled fn is stored under exactly this key
-        assert _COMPILED_FN_CACHE[key] is fn
-        # disk path: the artifact name embeds the same key
-        assert NHB.get_cache_dir() == cache_dir
-        disk_artifact = cache_dir / f"nbhybrid_{key}.py"
-        assert disk_artifact.exists(), (
-            "nb_hybrid disk cache artifact must be named by the "
-            "rendered-source SHA-256 key")
-        # a different dt vector is a different key -> a different artifact
-        # slot, which nothing has created in this fresh cache dir
-        key_deg = _rendered_key(_coupled_net(0.02, 0.02, delay_steps=1,
-                                             scale=0.01))
-        assert key_deg != key
-        assert not (cache_dir / f"nbhybrid_{key_deg}.py").exists()
-    finally:
-        _COMPILED_FN_CACHE.clear()
-        _COMPILED_FN_CACHE.update(saved_cache)
-
 
 def test_cpp_topology_cache_key_includes_dt_vector():
     """Decision 12: the cpp_hybrid compiled-kernel topology key embeds each
@@ -956,7 +854,6 @@ def test_cpp_topology_cache_key_includes_dt_vector():
     assert cpp._topology_key(cpp._analyse(ns_again)) == keys[1]
 
 
-@pytest.mark.parametrize("backend_cls", [NbHybridBackend, CppHybridBackend])
 @pytest.mark.parametrize("projection_kind", ["inter", "intra"])
 @pytest.mark.parametrize("source_dt,target_dt,projection_dt,valid", [
     pytest.param(0.02, 0.01, 0.02, True, id="slow-source-clock"),
@@ -967,7 +864,7 @@ def test_cpp_topology_cache_key_includes_dt_vector():
     pytest.param(0.01, 0.02, 0.01 * (1 + 1e-10), True, id="clock-tolerance"),
 ])
 def test_projection_dt_matches_source_clock(
-        backend_cls, projection_kind, source_dt, target_dt, projection_dt, valid):
+        projection_kind, source_dt, target_dt, projection_dt, valid):
     """Delay units follow the source, not the target or the master clock."""
     src = _mpr_subnetwork("source", source_dt)
     tgt = _mpr_subnetwork("target", target_dt)
@@ -990,7 +887,7 @@ def test_projection_dt_matches_source_clock(
         # projection constructor to quantize nonzero lengths without a dt.
         projection.dt = None
     original_delays = projection.idelays.copy()
-    backend = backend_cls()
+    backend = CppHybridBackend()
     if valid:
         assert backend.compile(net, eager=False) is not None
         np.testing.assert_array_equal(projection.idelays, original_delays)

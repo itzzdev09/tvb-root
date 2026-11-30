@@ -13,11 +13,14 @@ WEIGHTS = np.array([[0.25, 0.75, 0], [0, 0, 1]], dtype=np.float32)
 GATHER = [dict(n_voi=2, n_node=3)]
 
 
+LINEAR_MID = int(_cpp_hybrid.generic_model_table()["Linear"]["mid"])
+
+
 def _sim(width=1, k=1, dt=DT):
     sim = _cpp_hybrid.Sim(width)
     sim.set_opts(0, dt, 1)
-    # Native Linear (model id 4), zero drift; explicit per-step increments.
-    sim.add_subnet(3, 1, 1, 1, 4, 0, 1, k=k, dt=k * dt)
+    # Generated Linear model, zero drift; explicit per-step increments.
+    sim.add_subnet(3, 1, 1, 1, LINEAR_MID, 0, 1, k=k, dt=k * dt)
     sim.set_subnet_params(0, np.zeros((3, 1, width), dtype=np.float32))
     sim.set_voi_specs(0, [0, 0, 0, 1, 0, 0])  # x, x-x
     sim.set_subnet_state(0, np.broadcast_to(INITIAL.reshape(1, 3, 1, 1),
@@ -206,7 +209,7 @@ def test_native_regional_windows_guard_source_clock_and_topology_until_detached(
     with pytest.raises(RuntimeError, match="global complete window: detach before changing the clock"):
         sim.set_opts(0, 2 * DT, 1)
     with pytest.raises(RuntimeError, match="global complete window: detach before adding a subnet"):
-        sim.add_subnet(3, 1, 1, 1, 4, 0, 1, dt=DT)
+        sim.add_subnet(3, 1, 1, 1, LINEAR_MID, 0, 1, dt=DT)
     sim.set_voi_specs(0, [0, 0, 0, 1, 0, 0])  # identical rows and clock remain valid
     sim.set_opts(0, DT, 3)
     np.testing.assert_equal(sim.get_global_monitor_states(), before)
@@ -221,7 +224,7 @@ def test_native_regional_windows_guard_source_clock_and_topology_until_detached(
     np.testing.assert_array_equal(values[0, 0, :, 0], INITIAL + 7.5 * DELTA)
     sim.set_global_monitors(gather, [])
     sim.set_opts(0, 2 * DT, 1)
-    sim.add_subnet(3, 1, 1, 1, 4, 0, 1, dt=2 * DT)
+    sim.add_subnet(3, 1, 1, 1, LINEAR_MID, 0, 1, dt=2 * DT)
 
 
 def test_native_regional_window_checks_indices_before_narrowing():
@@ -510,7 +513,7 @@ def test_native_projection_window_rejects_nonlocal_geometry_and_invalid_source()
     sim.set_voi_specs(0, [0, 1, 0, 1, 0, 0])
     with pytest.raises(RuntimeError, match="invalid observed VOI source"):
         sim.set_global_monitors(GATHER, spec)
-    sim.add_subnet(3, 1, 1, 1, 4, 0, 1, dt=DT)
+    sim.add_subnet(3, 1, 1, 1, LINEAR_MID, 0, 1, dt=DT)
     with pytest.raises(RuntimeError, match="one regional subnet"):
         sim.set_global_monitors(GATHER * 2, spec)
 
@@ -526,7 +529,7 @@ def test_native_projection_window_guards_live_source_and_clock_until_detached():
     with pytest.raises(RuntimeError, match="detach before changing the clock"):
         sim.set_opts(0, 2 * DT, 1)
     with pytest.raises(RuntimeError, match="detach before adding a subnet"):
-        sim.add_subnet(3, 1, 1, 1, 4, 0, 1, dt=DT)
+        sim.add_subnet(3, 1, 1, 1, LINEAR_MID, 0, 1, dt=DT)
     sim.set_voi_specs(0, [0, 0, 0, 1, 0, 0])  # same source identity is allowed
     sim.set_opts(0, DT, 3)  # same clock is allowed
     np.testing.assert_equal(sim.get_global_monitor_states(), before)

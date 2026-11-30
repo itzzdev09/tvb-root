@@ -16,10 +16,20 @@ Notebook-facing helpers
   (vendored subset of the VBI feature taxonomy, Apache-2.0).
 """
 
-from ._cpp_hybrid import Sim, enable_generic_dfuns  # noqa: F401
-from .backend import CppHybridBackend, SweepResult  # noqa: F401
+try:
+    from ._cpp_hybrid import Sim, enable_generic_dfuns  # noqa: F401
+    from .backend import CppHybridBackend, SweepResult  # noqa: F401
+    _HAS_EXTENSION = True
+except ImportError:
+    _HAS_EXTENSION = False
+    Sim = None
+    enable_generic_dfuns = None
+    try:
+        from tvb.simulator.backend.hybrid_common import SweepResult  # noqa: F401
+    except ImportError:
+        SweepResult = None
 
 __all__ = [
-    "Sim", "enable_generic_dfuns", "CppHybridBackend", "SweepResult",
-    "notebook", "features",
-]
+    "Sim", "enable_generic_dfuns", "SweepResult",
+    "features",
+] + (["CppHybridBackend", "notebook"] if _HAS_EXTENSION else [])

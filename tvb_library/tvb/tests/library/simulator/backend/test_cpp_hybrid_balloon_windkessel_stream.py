@@ -16,12 +16,15 @@ GATHER = dict(n_voi=2, n_node=3, node_indices=[2, 0, 1])  # local node -> output
 INITIAL = np.full(3, BASELINE, dtype=np.float32)
 
 
+LINEAR_MID = int(_cpp_hybrid.generic_model_table()["Linear"]["mid"])
+
+
 def _sim(*, width=1, dt=DT, subnet_dt=None, k=1, modes=1, subnet_count=1):
     sim = _cpp_hybrid.Sim(width)
     sim.set_opts(0, dt, 1)
     for sn in range(subnet_count):
         # Linear model, zero drift: the noise argument is an explicit increment.
-        sim.add_subnet(3, 1, 1, 1, 4, 0, modes, k=k,
+        sim.add_subnet(3, 1, 1, 1, LINEAR_MID, 0, modes, k=k,
                        dt=k * dt if subnet_dt is None else subnet_dt)
         sim.set_subnet_params(sn, np.zeros((3, 1, width), dtype=np.float32))
         sim.set_voi_specs(sn, [1, 0, 0, 0, 0, 0])  # x-x, x
@@ -289,7 +292,7 @@ def test_native_bw_stream_explicit_attachment_and_checked_live_vois():
     with pytest.raises(RuntimeError, match="complete, disjoint node gather"):
         sim.set_global_monitors([dict(GATHER, node_indices=[0, 0, 1])], [_spec()])
     with pytest.raises(RuntimeError, match="slot must be unique"):
-        sim.set_global_monitors([GATHER], [_spec(), dict(slot=0, kind=9)])
+        sim.set_global_monitors([GATHER], [_spec(), dict(slot=0, kind=4, istep=4, dt=DT)])
     sim.set_voi_specs(0, [0, 6, 0, 0, 0, 0])  # invalid even in the unselected row
     with pytest.raises(RuntimeError, match="invalid observed VOI source"):
         sim.set_global_monitors([GATHER], [_spec()])
@@ -361,11 +364,11 @@ def test_native_bw_stream_accepts_a_binary32_representation_of_a_10ms_divisor():
     np.testing.assert_array_equal(values, np.zeros((2, 1, 3, 1), dtype=np.float32))
 
 
-def test_native_bw_stream_coexists_with_complete_window_hrf_and_endpoint_bw():
+def test_native_bw_stream_coexists_with_complete_window_hrf_and_subsample():
     companions = [dict(kind=4, slot=1, complete_window=True, istep=4, dt=DT, voi=[1]),
                   dict(kind=3, slot=2, istep=4, interim_istep=4, stock_steps=3,
                        hrf=[1, 0.25, 0.5], dt=DT, voi=[1]),
-                  dict(kind=9, slot=3, istep=4, bw_dt=0.0025, dt=DT, voi=[0])]
+                  dict(kind=2, slot=3, istep=4, dt=DT, voi=[0])]
     sim = _armed(extra=companions)
     obs = _neural_fixture(5, tail=0)
     delta = _increments(obs)
@@ -396,19 +399,19 @@ def test_native_bw_stream_coexists_with_complete_window_hrf_and_endpoint_bw():
             _assert_stream(actual, expected)
         np.testing.assert_equal(resumed.get_global_monitor_states(), sim.get_global_monitor_states())
 
-    bw, average, hrf, endpoint = [tuple(np.concatenate(rows) for rows in zip(*streams))
-                                  for streams in zip(*parts)]
+    bw, average, hrf, subsample = [tuple(np.concatenate(rows) for rows in zip(*streams))
+                                   for streams in zip(*parts)]
     _assert_oracle(bw, _oracle(obs), 10)
     np.testing.assert_array_equal(average[0], [5, 15, 25, 35, 45])
     np.testing.assert_array_equal(hrf[0], [10, 20, 30, 40, 50])
-    np.testing.assert_array_equal(endpoint[0], hrf[0])
+    np.testing.assert_array_equal(subsample[0], hrf[0])
     expected = obs[:, [1, 2, 0]].reshape(5, 4, 3).mean(axis=1)[:, None, :, None]
     expected_hrf = expected.copy()
     expected_hrf[1:] += 0.5 * expected[:-1]
     expected_hrf[2:] += 0.25 * expected[:-2]
     np.testing.assert_array_equal(average[1], expected)
     np.testing.assert_array_equal(hrf[1], expected_hrf)
-    np.testing.assert_array_equal(endpoint[1], np.zeros_like(expected))
+    np.testing.assert_array_equal(subsample[1], np.zeros_like(expected))
 
 
 def test_native_bw_stream_and_projection_window_restore_an_exact_mixed_set():

@@ -7,6 +7,8 @@ https://doi.org/10.1016/j.neuroimage.2007.07.040.
 No TVB monitor or native code is imported.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass, fields
 
 import numpy as np

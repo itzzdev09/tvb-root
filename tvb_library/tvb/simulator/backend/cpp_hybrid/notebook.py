@@ -33,9 +33,10 @@ import sys
 
 import numpy as np
 
-from .backend import CppHybridBackend, SweepResult
+from tvb.simulator.backend.hybrid_common import SweepResult
+from .backend import CppHybridBackend
 
-__all__ = ["sweep", "available_sweep_params", "default_width"]
+__all__ = ["sweep", "available_sweep_params", "default_width", "SweepResult"]
 
 _VALID_WIDTHS = (1, 4, 8, 16)
 
@@ -68,23 +69,9 @@ def default_width(n_sweeps: int, ns: "NetworkSet" = None) -> int:
 def available_sweep_params(ns: "NetworkSet"):
     """List valid swept-parameter keys for *ns*.
 
-    Returns a dict grouping ``coupling`` (aliases + projection attrs) and
-    ``model`` (``subnet.param`` dotted names).
+    Delegates to :meth:`NetworkSet.available_sweep_params`.
     """
-    from tvb.simulator.backend.hybrid_common import _NAMED_PARAM_ALIASES
-    acc = {"coupling": sorted(_NAMED_PARAM_ALIASES or []),
-           "projection": [], "model": []}
-    for sn in ns.subnets:
-        model = getattr(sn, "model", None)
-        if model is not None:
-            names = getattr(model, "global_parameter_names", None) \
-                or getattr(model, "parameter_names", None) or []
-            for p in names:
-                acc["model"].append(f"{sn.name}.{p}")
-    for proj in getattr(ns, "projections", []) or []:
-        acc["projection"].append(
-            f"{proj.source.name}_to_{proj.target.name}.<cfun_attr>")
-    return acc
+    return ns.available_sweep_params()
 
 
 def sweep(
@@ -99,9 +86,15 @@ def sweep(
     bold_period: float = None,
     chunk_size: int = None,
     initial_states: list = None,
+    node_indices: dict = None,
     features=None,
     grid: bool = False,
     bw: dict = None,
+    rng_mode: str = None,
+    seed: int = None,
+    noise_seeds=None,
+    shared_noise: bool = False,
+    retain_traces: bool = True,
     **sweeps,
 ) -> SweepResult:
     """Run a multithreaded SIMD parameter sweep on *network_set*.
@@ -131,6 +124,9 @@ def sweep(
     initial_states : list, optional
         Per-subnet initial state arrays forwarded to
         :meth:`CppHybridBackend.sweep`.
+    node_indices : dict, optional
+        Mapping from subnetwork name to global node indices forwarded to
+        :meth:`CppHybridBackend.sweep`.
     features : sequence of str, optional
         Optional online streaming feature names to compute during the sweep.
     grid : bool
@@ -144,11 +140,21 @@ def sweep(
         BalloonWindkessel monitor and ``local`` maps subnetwork names to such
         monitors. Each result has its own midpoint grid in ``bw_global`` or
         ``bw_local``. BW is fractional BOLD change, not HRF ``monitor='bold'``.
+    rng_mode : {"numpy", "philox"}, optional
+        Stochastic RNG mode forwarded when supported by
+        :meth:`CppHybridBackend.sweep`. Defaults to the backend's sweep default.
+    seed : int, optional
+        Base random seed for stochastic sweeps.
+    shared_noise : bool, default=False
+        If True, share the same noise realization across sweep members.
+    retain_traces : bool, default=True
+        Whether to retain full monitor time-series traces in the result.
     **sweeps : dict[str, array-like]
         Each key names a parameter to sweep and its value the 1-D values.
         Valid key forms (see :func:`available_sweep_params`):
         ``'coupling_scale'`` alias, ``'{proj_name}.{attr}'`` projection cfun
-        attribute, or ``'{subnet}.{param}'`` model parameter.  All arrays must
+        attribute, ``'{proj_name}.scale'``, ``'{subnet}.{param}'`` model
+        parameter, or ``'{subnet}.stim.{idx}.scale'``.  All arrays must
         have the same length and are paired elementwise (lockstep zip) by
         default. With ``grid=True`` lengths may differ; each must be nonempty
         and one-dimensional.
@@ -174,6 +180,11 @@ def sweep(
     width = int(width)
     if workers is None:
         workers = _default_workers()
+    if rng_mode is not None and rng_mode not in ("numpy", "philox"):
+        raise ValueError(
+            f"rng_mode must be 'numpy' or 'philox', got {rng_mode!r}"
+        )
+
     sweep_kwargs = dict(
         nstep=nstep,
         progress=progress,
@@ -184,21 +195,38 @@ def sweep(
         bold_period=bold_period,
         chunk_size=chunk_size,
         initial_states=initial_states,
+        shared_noise=bool(shared_noise),
+        retain_traces=bool(retain_traces),
     )
+    if node_indices is not None:
+        sweep_kwargs["node_indices"] = node_indices
     if bw is not None:
         sweep_kwargs["bw"] = bw
     if features is not None:
         sweep_kwargs["features"] = features
-    if network_set is not None:
-        try:
-            CppHybridBackend._resolve_sweep(network_set, params)
-        except ValueError as e:
+    if rng_mode is not None:
+        sweep_kwargs["rng_mode"] = rng_mode
+    if seed is not None:
+        sweep_kwargs["seed"] = int(seed)
+    if noise_seeds is not None:
+        sweep_kwargs["noise_seeds"] = noise_seeds
+
+    try:
+        return CppHybridBackend().sweep(
+            network_set, params, **sweep_kwargs,
+        )
+    except ValueError as e:
+        if network_set is not None and any(
+            tok in str(e).lower()
+            for tok in ("resolve", "unknown", "parameter", "not found")
+        ):
             opts = available_sweep_params(network_set)
-            raise ValueError(
+            msg = (
                 f"{e}\nTry one of: coupling {opts['coupling']}; "
                 f"model {opts['model'][:12]}...; "
                 f"projection attrs e.g. {opts['projection'][:6]}"
-            ) from e
-    return CppHybridBackend().sweep(
-        network_set, params, **sweep_kwargs,
-    )
+            )
+            if opts.get("stimulus"):
+                msg += f"; stimulus {opts['stimulus'][:6]}"
+            raise ValueError(msg) from e
+        raise

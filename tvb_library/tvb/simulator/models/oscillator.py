@@ -565,14 +565,13 @@ class Kuramoto(Model):
 
         I = coupling[0, :] + local_range_coupling
 
-        if not hasattr(self, "derivative"):
-            self.derivative = numpy.empty((1,) + theta.shape)
+        derivative = numpy.empty((1,) + theta.shape)
 
         # phase update
-        self.derivative[0] = self.omega + I
+        derivative[0] = self.omega + I
 
         # all this pi makeh me have great hungary, can has sum NaN?
-        return self.derivative
+        return derivative
 
 
 class SupHopf(ModelNumbaDfun):

@@ -1,4 +1,4 @@
-"""Regression contracts for backend-neutral hybrid helpers and Numba aliases."""
+"""Regression contracts for backend-neutral hybrid helpers."""
 
 from types import SimpleNamespace as NS
 
@@ -10,26 +10,6 @@ from tvb.simulator.hybrid import coupling
 from tvb.simulator.monitors import (
     AfferentCoupling, GlobalAverage, Raw, SubSample, TemporalAverage,
 )
-
-
-@pytest.mark.parametrize("name", [
-    "_CFUN_PARAM_ATTRS", "_CFUN_ATTR_TO_IDX", "_NAMED_PARAM_ALIASES",
-    "_compute_chunk_size", "_aggregate_chunks_to_period", "_aggregate_raw_outputs",
-    "_copy_monitor_states", "_apply_monitors", "_validate_multi_dt",
-    "_stim_master_grid", "_can_merge_subnets", "_merge_subnet_outputs",
-    "_merge_and_global_average", "_merge_and_spatial_average", "_cfun_type",
-])
-def test_numba_keeps_identical_helper_aliases(name):
-    from tvb.simulator.backend import nb_hybrid
-
-    assert getattr(nb_hybrid, name) is getattr(common, name)
-
-
-def test_numba_keeps_static_named_parameter_alias():
-    from tvb.simulator.backend.nb_hybrid import NbHybridBackend
-
-    assert NbHybridBackend._resolve_named_params is common._resolve_named_params
-    assert NbHybridBackend()._resolve_named_params is common._resolve_named_params
 
 
 def test_monitor_chunk_size_and_partial_raw_aggregation():

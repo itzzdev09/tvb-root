@@ -11,8 +11,9 @@ from tvb.simulator.hybrid.network import NetworkSet
 from tvb.simulator.hybrid.subnetwork import Subnetwork
 from tvb.simulator.hybrid.inter_projection import InterProjection
 from tvb.simulator.hybrid.coupling import Linear
-from tvb.simulator.backend.nb_hybrid import NbHybridBackend
+from tvb.simulator.backend import hybrid_common as _hc
 from tvb.simulator.backend.cpp_hybrid.backend import CppHybridBackend
+from .test_cpp_hybrid_parity import _run_python_network
 
 DT = 0.1
 NSTEP = 60
@@ -43,117 +44,126 @@ def _network():
     return ns
 
 
+def _run_python_monitors(monitors, nstep=NSTEP, chunk_size=None):
+    """Run pure-Python NetworkSet.step and dispatch through shared _apply_monitors."""
+    ns = _network()
+    raw_step1 = _run_python_network(ns, nstep)
+    cs = chunk_size if chunk_size is not None else _hc._compute_chunk_size(monitors, DT)
+    raw_agg = _hc._aggregate_raw_outputs(raw_step1, cs)
+    subnet_infos = CppHybridBackend()._analyse(ns).subnets
+    return _hc._apply_monitors(
+        raw_agg,
+        monitors,
+        DT,
+        chunk_size=cs,
+        subnet_infos=subnet_infos,
+        bold_raw_outputs=raw_step1,
+        temporal_raw_outputs=raw_step1,
+    )
+
+
 def _run_pair(monitors, chunk_size=None):
-    nb_out = NbHybridBackend().compile(_network(), eager=True).run(
-        NSTEP, chunk_size=chunk_size, monitors=monitors)
+    py_out = _run_python_monitors(monitors, nstep=NSTEP, chunk_size=chunk_size)
     cpp_out = CppHybridBackend().run_network(_network(), NSTEP,
                                              chunk_size=chunk_size,
                                              monitors=monitors)
-    return nb_out, cpp_out
+    return py_out, cpp_out
 
 
-def _run_pair_n(monitors, nstep, chunk_size=None):
-    """nb_hybrid run at an explicit step count (kernel-engine tests)."""
-    return NbHybridBackend().compile(_network(), eager=True).run(
-        nstep, chunk_size=chunk_size, monitors=monitors)
-
-
-def _assert_streams(nb_out, cpp_out, tag):
-    assert len(nb_out) == len(cpp_out), tag
-    for mi, (per_nb, per_cpp) in enumerate(zip(nb_out, cpp_out)):
-        assert len(per_nb) == len(per_cpp), (tag, mi)
-        for si, (t_nb, d_nb) in enumerate(per_nb):
+def _assert_streams(ref_out, cpp_out, tag):
+    assert len(ref_out) == len(cpp_out), tag
+    for mi, (per_ref, per_cpp) in enumerate(zip(ref_out, cpp_out)):
+        assert len(per_ref) == len(per_cpp), (tag, mi)
+        for si, (t_ref, d_ref) in enumerate(per_ref):
             t_cp, d_cp = per_cpp[si]
             np.testing.assert_allclose(
-                d_cp, d_nb, rtol=1e-3, atol=1e-4,
+                d_cp, d_ref, rtol=1e-3, atol=1e-4,
                 err_msg=f"{tag} monitor#{mi} subnet#{si}")
 
 
-def _gather_temporal_reference(nb_streams):
-    times, data = zip(*nb_streams)
-    # The fixture has contiguous source indices. Numba serves separate streams;
-    # the native global TemporalAverage now gathers before reducing.
+def _gather_temporal_reference(ref_streams):
+    times, data = zip(*ref_streams)
+    # The fixture has contiguous source indices. _apply_monitors serves separate
+    # streams; the native global TemporalAverage gathers before reducing.
     return [(times[0], np.concatenate(data, axis=2))]
 
 
 def test_raw():
     from tvb.simulator.monitors import Raw
-    nb, cpp = _run_pair([Raw()])
-    _assert_streams(nb, cpp, "Raw")
+    ref, cpp = _run_pair([Raw()])
+    _assert_streams(ref, cpp, "Raw")
 
 
 def test_temporal_average():
     from tvb.simulator.monitors import TemporalAverage
-    nb, cpp = _run_pair([TemporalAverage(period=0.5)])
-    _assert_streams([_gather_temporal_reference(nb[0])], cpp, "TemporalAverage")
+    ref, cpp = _run_pair([TemporalAverage(period=0.5)])
+    _assert_streams([_gather_temporal_reference(ref[0])], cpp, "TemporalAverage")
 
 
 def test_subsample():
     from tvb.simulator.monitors import SubSample
-    nb, cpp = _run_pair([SubSample(period=1.0)], chunk_size=1)
-    _assert_streams(nb, cpp, "SubSample")
+    ref, cpp = _run_pair([SubSample(period=1.0)], chunk_size=1)
+    _assert_streams(ref, cpp, "SubSample")
 
 
 def test_global_average():
     from tvb.simulator.monitors import GlobalAverage
-    nb, cpp = _run_pair([GlobalAverage(period=0.3)])
-    _assert_streams(nb, cpp, "GlobalAverage")
+    ref, cpp = _run_pair([GlobalAverage(period=0.3)])
+    _assert_streams(ref, cpp, "GlobalAverage")
 
 
 def test_afferent_coupling():
     from tvb.simulator.monitors import AfferentCoupling
-    nb, cpp = _run_pair([AfferentCoupling()])
-    _assert_streams(nb, cpp, "AfferentCoupling")
+    ref, cpp = _run_pair([AfferentCoupling()])
+    _assert_streams(ref, cpp, "AfferentCoupling")
 
 
 def test_afferent_coupling_temporal_average():
     from tvb.simulator.monitors import AfferentCouplingTemporalAverage
-    nb, cpp = _run_pair([AfferentCouplingTemporalAverage(period=0.5)])
-    _assert_streams(nb, cpp, "AfferentCouplingTemporalAverage")
+    ref, cpp = _run_pair([AfferentCouplingTemporalAverage(period=0.5)])
+    _assert_streams(ref, cpp, "AfferentCouplingTemporalAverage")
 
 
 def test_spatial_average():
     from tvb.simulator.monitors import SpatialAverage
     m = SpatialAverage(period=0.5)
     m.configure()  # default weights (identity / uniform)
-    nb, cpp = _run_pair([m])
-    _assert_streams(nb, cpp, "SpatialAverage")
+    ref, cpp = _run_pair([m])
+    _assert_streams(ref, cpp, "SpatialAverage")
 
 
 def test_raw_voi():
     from tvb.simulator.monitors import RawVoi
-    nb, cpp = _run_pair([RawVoi()])
-    _assert_streams(nb, cpp, "RawVoi")
+    ref, cpp = _run_pair([RawVoi()])
+    _assert_streams(ref, cpp, "RawVoi")
 
 
 def test_bold():
     from tvb.simulator.monitors import Bold
-    nb, cpp = _run_pair([Bold(period=1.0)])
-    _assert_streams(nb, cpp, "Bold")
+    ref, cpp = _run_pair([Bold(period=1.0)])
+    _assert_streams(ref, cpp, "Bold")
 
 
 def test_projection():
-    from tvb.simulator.monitors import Projection
     from tvb.simulator.monitors import Projection as _P
     m = _P(period=0.5)
     ns = _network()
     n_node = sum(sn.nnodes for sn in ns.subnets)
     rng = np.random.RandomState(3)
     m.gain = rng.rand(2, n_node).astype(np.float32)
-    nb, cpp = _run_pair([m])
-    _assert_streams(nb, cpp, "Projection")
+    ref, cpp = _run_pair([m])
+    _assert_streams(ref, cpp, "Projection")
 
 
 # ---------------------------------------------------------------------------
 # Kernel monitor engines (handoff item 8)
 #
-# CppHybridBackend now runs Bold's HRF convolution and Raw/SubSample
-# collection inside the C++ step loop (kernel monitor engines).  The shared
-# Python _apply_monitors path remains the parity reference: these tests
-# compare the engine output against both (a) the same backend with
+# CppHybridBackend runs Bold's HRF convolution and Raw/SubSample collection
+# inside the C++ step loop (kernel monitor engines).  The shared Python
+# _apply_monitors path remains the parity reference: these tests compare the
+# engine output against both (a) the same backend with
 # enable_kernel_monitors=False (identical kernel rows, so any difference is
-# the moved monitor math) and (b) NbHybridBackend, always at the card's
-# rtol 1e-3 / atol 1e-4.
+# the moved monitor math) and (b) pure-Python NetworkSet + _apply_monitors.
 # ---------------------------------------------------------------------------
 
 BOLD_PERIOD = 2000.0      # TR
@@ -210,13 +220,18 @@ def test_bold_engine_long_full_stock_fill_and_wrap():
 
 
 def test_bold_engine_cross_backend_long():
-    """Engine (cpp) vs shared Python reference (nb_hybrid) at 40 s-of-sim
-    scale (2 full TRs, stock ~20% filled)."""
+    """Engine (cpp) vs Python host Bold reference at 40 s-of-sim scale
+    (2 full TRs, stock ~20% filled) plus pure-Python NetworkSet cross-check."""
     from tvb.simulator.monitors import Bold
     nstep = 40000
-    nb = [_run_pair_n([Bold(period=BOLD_PERIOD)], nstep)]
+    ref = _run_cpp(_cpp_reference(), [Bold(period=BOLD_PERIOD)], nstep)
     cpp = _run_cpp(CppHybridBackend(), [Bold(period=BOLD_PERIOD)], nstep)
-    _assert_close("Bold engine vs nb long", cpp, nb, check_times=False)
+    _assert_close("Bold engine vs host ref long", cpp, ref)
+
+    # Also cross-check against pure-Python NetworkSet.step over 2 full short TRs
+    py_ref = [_run_python_monitors([Bold(period=20.0)], nstep=400)]
+    cpp_short = _run_cpp(CppHybridBackend(), [Bold(period=20.0)], 400)
+    _assert_close("Bold engine vs pure Python", cpp_short, py_ref, check_times=False)
 
 
 def test_bold_engine_multicall_continuation():
@@ -317,9 +332,7 @@ def test_chunk_size_gt1_all_kernel_monitors():
         AfferentCouplingTemporalAverage(period=0.5),
         Bold(period=2.0),
     ]
-    nb_out = NbHybridBackend().compile(_network(), eager=True).run(
-        NSTEP, chunk_size=5, monitors=mons,
-    )
+    ref_out = _run_python_monitors(mons, nstep=NSTEP, chunk_size=5)
 
     be = CppHybridBackend()
     seen = {}
@@ -337,8 +350,8 @@ def test_chunk_size_gt1_all_kernel_monitors():
     assert seen["cs"] == 5
     assert seen["need_tavg"] is False
     assert seen["need_ctavg"] is False
-    nb_out = [_gather_temporal_reference(nb_out[0]), *nb_out[1:]]
-    _assert_streams(nb_out, cpp_out, "chunk_size=5 all kmon")
+    ref_out = [_gather_temporal_reference(ref_out[0]), *ref_out[1:]]
+    _assert_streams(ref_out, cpp_out, "chunk_size=5 all kmon")
 
 
 def test_voi_subset_selection_all_monitors():
@@ -362,17 +375,17 @@ def test_voi_subset_selection_all_monitors():
         ("cs1", _run_pair(mons_cs1, chunk_size=1)),
         ("ctavg", _run_pair([AfferentCouplingTemporalAverage(period=0.5, variables_of_interest=voi)])),
     ]
-    for label, (nb_out, cpp_out) in pairs:
+    for label, (ref_out, cpp_out) in pairs:
         if label == "cs1":
-            nb_out = [*nb_out[:2], _gather_temporal_reference(nb_out[2]), nb_out[3]]
-        assert len(nb_out) == len(cpp_out), label
-        for mi, (per_nb, per_cpp) in enumerate(zip(nb_out, cpp_out)):
-            assert len(per_nb) == len(per_cpp), (label, mi)
-            for si, ((_tn, d_nb), (_tc, d_cp)) in enumerate(zip(per_nb, per_cpp)):
+            ref_out = [*ref_out[:2], _gather_temporal_reference(ref_out[2]), ref_out[3]]
+        assert len(ref_out) == len(cpp_out), label
+        for mi, (per_ref, per_cpp) in enumerate(zip(ref_out, cpp_out)):
+            assert len(per_ref) == len(per_cpp), (label, mi)
+            for si, ((_tr, d_ref), (_tc, d_cp)) in enumerate(zip(per_ref, per_cpp)):
                 assert d_cp.shape[1] == 1, f"{label} monitor#{mi} did not filter VOIs"
-                d_ref = d_nb[:, voi] if d_nb.shape[1] > 1 else d_nb
+                d_exp = d_ref[:, voi] if d_ref.shape[1] > 1 else d_ref
                 np.testing.assert_allclose(
-                    d_cp, d_ref, rtol=1e-3, atol=1e-4,
+                    d_cp, d_exp, rtol=1e-3, atol=1e-4,
                     err_msg=f"VOI subset {label} monitor#{mi} subnet#{si}",
                 )
 
@@ -387,7 +400,7 @@ def test_multisubnet_global_and_spatial_average_monitors_cpp():
         [0, 0, 0, 0.25, 0.25, 0.25, 0.25],
     ], dtype=np.float64)
     mons = [GlobalAverage(period=0.5), sa]
-    nb_out = NbHybridBackend().compile(_network(), eager=True).run(NSTEP, monitors=mons)
+    ref_out = _run_python_monitors(mons, nstep=NSTEP)
 
     be = CppHybridBackend()
     seen = {}
@@ -401,7 +414,7 @@ def test_multisubnet_global_and_spatial_average_monitors_cpp():
     cpp_out = be.run_network(_network(), NSTEP, monitors=mons)
 
     assert seen["need_tavg"] is False
-    _assert_streams(nb_out, cpp_out, "multi-subnet Global/Spatial")
+    _assert_streams(ref_out, cpp_out, "multi-subnet Global/Spatial")
     for ((times, _),) in cpp_out:
         np.testing.assert_array_equal(times, (np.arange(5, NSTEP + 1, 5) - 2.5) * DT)
 

@@ -33,11 +33,196 @@ public hybrid Simulator use these Python/NumPy operations.
 from __future__ import annotations
 
 import copy
+import dataclasses
 from typing import Optional
 
 import numpy as np
 
 from tvb.simulator.hybrid.network import NetworkSet
+
+
+@dataclasses.dataclass
+class SweepResult:
+    """Sweep results, including optional fractional BW streams.
+
+    ``bw_global`` and each value of ``bw_local`` are ``(times, data)`` pairs.
+    Times are physical midpoint milliseconds; data axes are sweep row, time,
+    VOI, node, mode. Multi-source global nodes are canonical; single-source
+    global and local nodes retain source order. BW grids are independent of
+    the legacy ``times`` field and incomplete periods are not emitted.
+    """
+
+    tavg: dict = dataclasses.field(default_factory=dict)
+    merged_tavg: np.ndarray = None
+    ctavg: dict = dataclasses.field(default_factory=dict)
+    times: np.ndarray = None
+    sweep_values: np.ndarray = None
+    snapshot: Optional[dict] = None
+    backend: str = ""
+    elapsed: float = 0.0
+    raw: Optional[dict] = None
+    bold: Optional[dict] = None
+    param_keys: Optional[list] = None
+    online_features: Optional[dict] = None
+    bw_global: Optional[tuple] = None
+    bw_local: dict = dataclasses.field(default_factory=dict)
+
+    # --- notebook sugar --------------------------------------------------
+    def squeezed(self, subnet=None):
+        """(sweep, time, svar, node) view for one subnet (or the merged).
+
+        The trailing ``[..., 1]`` lane axis is dropped; ``subnet`` selects a
+        named subnet, defaulting to the merged table for multi-subnet nets.
+        """
+        if subnet is None:
+            return np.asarray(self.merged_tavg)[..., 0]
+        return np.asarray(self.tavg[subnet])[..., 0]
+
+    def ts(self, svar=0, subnet=None):
+        """(sweep, node, time) time series for one state variable.
+
+        Convenience for feeding straight to :func:`features` / feature
+        computation: time is moved to the last axis.
+        """
+        a = self.squeezed(subnet)                      # (sweep, time, svar, node)
+        return np.moveaxis(a[:, :, svar, :], 1, -1)    # (sweep, node, time)
+
+    def to_dataframe(self, svar=0, subnet=None, average_time=True):
+        """pandas DataFrame, one row per sweep member.
+
+        Columns are the swept parameters then per-node values of ``svar``
+        (time-averaged by default, as ``{node}``).  Requires pandas.
+        """
+        import pandas as pd
+        sv = np.asarray(self.sweep_values)
+        if sv.ndim == 1:
+            sv = sv[:, None]
+        n = sv.shape[0]
+        keys = self.param_keys or [f"param{i}" for i in range(sv.shape[1])]
+        data = {k: sv[:, j] for j, k in enumerate(keys)}
+        a = self.squeezed(subnet)              # (sweep, time, svar, node)
+        va = a[:, :, svar, :]
+        for node in range(va.shape[2]):
+            col = va[:, :, node]
+            data[str(node)] = col.mean(axis=1) if average_time else col[:, -1]
+        return pd.DataFrame(data, index=range(n))
+
+    def features(self, feature_names, svar=0, subnet=None, fs=1.0, **params):
+        """Compute data-features over the per-sweep time series.
+
+        Returns a dict ``{feature: ndarray}`` computed over the time axis of
+        ``svar`` for every sweep member -- ideal for sweeping a parameter and
+        plotting each feature against it.
+
+        Handles both v1 (3D/4D) and v2 ``SweepFeatureOutput`` (4D/5D with
+        trailing ``n_modes`` axis) online feature arrays, squeezing a
+        trailing singleton mode axis (``n_modes == 1``) while preserving it
+        when ``n_modes > 1``.
+        """
+        _multi_comp_features = frozenset({
+            "moments",
+            "spectrum_stats",
+            "spectrum_moments",
+            "order_stats",
+        })
+        out = {}
+        remaining = []
+        # Fast path: reuse precomputed online/sweep features when available.
+        onl_src = None
+        if self.online_features is not None and not params.get("indices"):
+            if subnet is not None and subnet in self.online_features:
+                onl_src = self.online_features[subnet]
+            elif subnet is None and len(self.online_features) == 1:
+                onl_src = next(iter(self.online_features.values()))
+        order_req = int(params.get("order", 4))
+        has_traces = bool(self.tavg) or (self.merged_tavg is not None)
+        for k in feature_names:
+            if onl_src is not None and isinstance(k, str) and k in onl_src:
+                arr = np.asarray(onl_src[k], dtype=np.float64)
+                if k in ("moments", "spectrum_moments"):
+                    if arr.ndim not in (4, 5) or arr.shape[1] != order_req + 1:
+                        remaining.append(k)
+                        continue
+                if k == "spectrum_auc" and has_traces and (
+                    params.get("lo") is not None or params.get("hi") is not None
+                ):
+                    remaining.append(k)
+                    continue
+                if k in _multi_comp_features:
+                    if arr.ndim == 5:
+                        # (n_sweep, n_comp, n_voi, n_space, n_modes)
+                        sub = arr[:, :, svar, :, :]
+                        if sub.shape[-1] == 1:
+                            sub = sub[..., 0]
+                        out[k] = np.moveaxis(sub, 1, 0)
+                    elif arr.ndim == 4:
+                        # (n_sweep, n_comp, n_voi, n_space)
+                        out[k] = np.moveaxis(arr[:, :, svar, :], 1, 0)
+                    else:
+                        raise ValueError(
+                            f"Unexpected rank {arr.ndim} for multi-component "
+                            f"online feature {k!r} with shape {arr.shape}"
+                        )
+                elif k == "psd_raw":
+                    if arr.ndim == 5:
+                        # (n_sweep, n_voi, n_space, n_modes, n_freq)
+                        sub = arr[:, svar, :, :, :]
+                        if sub.shape[-2] == 1:
+                            sub = sub[:, :, 0, :]
+                        out[k] = sub
+                    elif arr.ndim == 4:
+                        # (n_sweep, n_voi, n_space, n_freq)
+                        out[k] = arr[:, svar, :, :]
+                    else:
+                        raise ValueError(
+                            f"Unexpected rank {arr.ndim} for online feature "
+                            f"'psd_raw' with shape {arr.shape}"
+                        )
+                else:
+                    if arr.ndim == 4:
+                        # (n_sweep, n_voi, n_space, n_modes)
+                        sub = arr[:, svar, :, :]
+                        if sub.shape[-1] == 1:
+                            sub = sub[..., 0]
+                        out[k] = sub
+                    elif arr.ndim == 3:
+                        # (n_sweep, n_voi, n_space)
+                        out[k] = arr[:, svar, :]
+                    else:
+                        raise ValueError(
+                            f"Unexpected rank {arr.ndim} for scalar online "
+                            f"feature {k!r} with shape {arr.shape}"
+                        )
+            elif (
+                onl_src is not None
+                and not isinstance(k, str)
+                and not has_traces
+                and k in onl_src
+            ):
+                arr = np.asarray(onl_src[k], dtype=np.float64)
+                out[k] = arr[:, svar, ...]
+            else:
+                remaining.append(k)
+        if not remaining:
+            return out
+
+        from tvb.simulator.backend.cpp_hybrid import features as _feat
+        ts = self.ts(svar=svar, subnet=subnet)   # (sweep, node, time)
+        str_feats = [k for k in remaining if isinstance(k, str)]
+        call_feats = [k for k in remaining if not isinstance(k, str)]
+        if str_feats:
+            # Batch C++ path over (time, sweep, node)
+            ts_t = np.moveaxis(ts, -1, 0)        # (time, sweep, node)
+            for k, val in _feat.compute_features(
+                    ts_t, str_feats, fs=fs, **params):
+                out[k] = np.asarray(val, dtype=np.float64)
+        for k in call_feats:
+            res = np.empty(ts.shape[:2], dtype=np.float64)
+            for si in range(ts.shape[0]):
+                cur = np.moveaxis(ts[si], -1, 0)     # (time, node)
+                res[si] = _feat.compute_feature(cur, k, fs=fs, **params)
+            out[k] = res
+        return out
 
 
 _CFUN_PARAM_ATTRS: dict = {
@@ -126,7 +311,7 @@ def _compute_chunk_size(monitors, dt):
 def _aggregate_chunks_to_period(times, data, period, dt, chunk_size):
     """Aggregate per-chunk data into period-sized windows.
 
-    When chunk_size < monitor period (in steps), the JIT produces more chunks
+    When chunk_size < monitor period (in steps), the compiled kernel produces more chunks
     than monitor samples. This function groups consecutive chunks into windows
     of `istep / chunk_size` chunks each, averages each window, and returns
     the downsampled result with midpoint times.
@@ -270,12 +455,12 @@ def _apply_monitors(
                 m._config_dt(dt)
         else:
             raise NotImplementedError(
-                f"Monitor {type(m).__name__} is not yet supported by the Numba backend. "
+                f"Monitor {type(m).__name__} is not yet supported by the compiled hybrid backend. "
                 "Supported: TemporalAverage, Raw, SubSample, GlobalAverage, "
                 "AfferentCoupling, SpatialAverage, Projection (EEG/MEG/iEEG), Bold."
             )
 
-    # Extract pre-computed JIT monitor data if available
+    # Extract pre-computed kernel monitor data if available
     spatial_per_sn = monitor_data.get('spatial', []) if monitor_data else []
     proj_per_sn = monitor_data.get('proj', []) if monitor_data else []
 
@@ -365,12 +550,12 @@ def _apply_monitors(
                     ))
             elif isinstance(m, SpatialAverage):
                 # In merged mode, spatial_mean covers all connectome nodes,
-                # so per-subnet JIT spatial is wrong. Use merged data instead.
+                # so per-subnet kernel spatial is wrong. Use merged data instead.
                 if should_merge and hasattr(m, 'spatial_mean'):
                     # Defer: store raw data, compute spatial after merge
                     per_subnet.append((times, data))
                 else:
-                    # Use JIT-precomputed if available
+                    # Use kernel-precomputed if available
                     if si < len(spatial_per_sn) and spatial_per_sn[si].ndim == 4 and spatial_per_sn[si].shape[2] > 0:
                         sa_data = spatial_per_sn[si]
                     elif hasattr(m, 'spatial_mean'):
@@ -454,7 +639,7 @@ def _apply_monitors(
                 per_subnet.append((times, data))
             else:
                 raise NotImplementedError(
-                    f"Monitor {type(m).__name__} is not yet supported by the Numba backend. "
+                    f"Monitor {type(m).__name__} is not yet supported by the compiled hybrid backend. "
                     "Supported: TemporalAverage, Raw, SubSample, GlobalAverage, "
                     "AfferentCoupling, SpatialAverage, Projection (EEG/MEG/iEEG)."
                 )
@@ -537,7 +722,7 @@ def _validate_multi_dt(network_set: NetworkSet) -> float:
 def _stim_master_grid(stim, dt0: float, last_step: int):
     """Return a Stim whose temporal pattern is configured on the master grid.
 
-    Multi-dt decision 7 (parity_audit.md §6): stimuli are evaluated on the
+    Multi-dt rule 7: stimuli are evaluated on the
     master dt0 grid, one evaluation per master step, indexed by the global
     step.  ``Stim.configure`` builds the pattern's time axis on the target
     subnet's own dt (``target.scheme.dt``), which for a slow subnet
@@ -585,11 +770,11 @@ def _can_merge_subnets(subnet_infos: list) -> bool:
     voi_counts = [len(si.model.variables_of_interest) for si in subnet_infos]
     if len(set(voi_counts)) != 1:
         return False
-    # All must share the same dt (multi-dt support, parity_audit.md §6
-    # decision 9): merging per-subnet outputs onto one node axis would
-    # silently erase the per-subnet dt distinction, so merged views require
-    # provably equal dt (equal k_j).  A subnet info without a dt cannot be
-    # proven equal, so it refuses the merge as well (no silent 0.0 default).
+    # All must share the same dt (multi-dt rule 9): merging per-subnet outputs
+    # onto one node axis would silently erase the per-subnet dt distinction, so
+    # merged views require provably equal dt (equal k_j).  A subnet info without
+    # a dt cannot be proven equal, so it refuses the merge as well (no silent
+    # 0.0 default).
     dts = [getattr(si, "dt", None) for si in subnet_infos]
     if any(dt_val is None for dt_val in dts):
         return False
@@ -698,7 +883,7 @@ def _cfun_type(p: "ProjectionInfo") -> str:
             return "pre_sigmoidal_dynamic"
         return "pre_sigmoidal"
     raise NotImplementedError(
-        f"NbHybridBackend does not support coupling {cfun_class.__name__}. "
+        f"Hybrid backend does not support coupling {cfun_class.__name__}. "
         "Use one of the explicitly supported hybrid coupling classes: Linear, "
         "Scaling, Sigmoidal, SigmoidalJansenRit, Kuramoto, Difference, "
         "HyperbolicTangent, PreSigmoidal, or None."
@@ -707,17 +892,29 @@ def _cfun_type(p: "ProjectionInfo") -> str:
 
 def _resolve_named_params(network_set, params):
     """Resolve a named-parameter dict to ``(sweep_descriptor, sweep_values)``."""
-    # Collect all projections with names
-    # Each entry: (lookup_name, proj, actual_name_for_descriptor)
+    subnets = list(getattr(network_set, "subnets", None) or ())
+    subnet_by_name = {str(sn.name): sn for sn in subnets}
+
+    # Collect all projections with lookup names.
+    # Each entry: (lookup_aliases, proj, actual_name_for_descriptor)
     all_projs = []
-    for proj in network_set.projections:
-        actual_name = f"{proj.source.name}_to_{proj.target.name}"
-        all_projs.append((actual_name, proj, actual_name))
-    for sn in network_set.subnets:
-        for p in sn.projections:
+    for proj in (getattr(network_set, "projections", None) or ()):
+        default_name = f"{proj.source.name}_to_{proj.target.name}"
+        raw_name = getattr(proj, "name", None)
+        actual_name = str(raw_name) if raw_name else default_name
+        aliases = {default_name, actual_name}
+        all_projs.append((aliases, proj, actual_name))
+    for sn in subnets:
+        sn_projs = list(getattr(sn, "projections", None) or ())
+        for p in sn_projs:
             raw_name = getattr(p, "name", None) or "intra"
-            qualified = f"{sn.name}.{raw_name}" if raw_name == "intra" else raw_name
-            all_projs.append((qualified, p, raw_name))
+            qualified = f"{sn.name}.{raw_name}" if raw_name == "intra" else str(raw_name)
+            aliases = {qualified, f"{sn.name}.{raw_name}"}
+            if raw_name == "intra" or len(sn_projs) == 1:
+                aliases.add(f"{sn.name}.intra")
+            if raw_name != "intra":
+                aliases.add(str(raw_name))
+            all_projs.append((aliases, p, str(raw_name)))
 
     dims = []
     for pname, values in params.items():
@@ -734,11 +931,51 @@ def _resolve_named_params(network_set, params):
 
     for dim_idx, (key, _values) in enumerate(params.items()):
         resolved = False
+        parts = key.split(".")
+
+        # Stimulus scale: "{subnet}.stim.{idx}.scale" or "{subnet}.stim.scale"
+        if (
+            len(parts) == 4
+            and parts[0] in subnet_by_name
+            and parts[1] == "stim"
+            and parts[3] == "scale"
+        ):
+            try:
+                stim_idx = int(parts[2])
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid stimulus index in sweep parameter '{key}'."
+                ) from exc
+            n_stims = len(getattr(subnet_by_name[parts[0]], "stimuli", None) or ())
+            if stim_idx < 0 or stim_idx >= n_stims:
+                raise ValueError(
+                    f"Stimulus index {stim_idx} out of range for subnet '{parts[0]}' "
+                    f"(has {n_stims} stimuli)."
+                )
+            sweep_descriptor.append({
+                "type": "stim_scale", "subnet": parts[0], "stim_idx": stim_idx,
+            })
+            continue
+        if (
+            len(parts) == 3
+            and parts[0] in subnet_by_name
+            and parts[1] == "stim"
+            and parts[2] == "scale"
+        ):
+            n_stims = len(getattr(subnet_by_name[parts[0]], "stimuli", None) or ())
+            if n_stims == 0:
+                raise ValueError(
+                    f"Subnet '{parts[0]}' has no stimuli for sweep parameter '{key}'."
+                )
+            sweep_descriptor.append({
+                "type": "stim_scale", "subnet": parts[0], "stim_idx": 0,
+            })
+            continue
 
         # Try alias first ('coupling_scale', 'scale', etc.)
         if key in _NAMED_PARAM_ALIASES:
             alias = _NAMED_PARAM_ALIASES[key]
-            for lookup, proj, actual in all_projs:
+            for aliases, proj, actual in all_projs:
                 cfun = proj.cfun
                 if cfun is None:
                     continue
@@ -754,13 +991,21 @@ def _resolve_named_params(network_set, params):
             if resolved:
                 continue
 
-        # Proj.attr: try "{proj}.{attr}" before model params so that
-        # "ctx.intra.b" resolves to the intra-projection's cfun 'b'
-        # rather than treating "intra.b" as a model parameter.
+        # Projection scale or cfun attr: try "{proj}.scale" / "{proj}.{attr}"
+        # before model params so "ctx.intra.b" or "ctx.intra.scale" resolves
+        # to the projection rather than treating "intra.*" as a model param.
         if "." in key:
             proj_name, attr = key.rsplit(".", 1)
-            for lookup, proj, actual in all_projs:
-                if lookup == proj_name or lookup.endswith("." + proj_name):
+            for aliases, proj, actual in all_projs:
+                if proj_name in aliases or any(
+                    a.endswith("." + proj_name) for a in aliases
+                ):
+                    if attr == "scale":
+                        sweep_descriptor.append({
+                            "type": "proj_scale", "projection": actual,
+                        })
+                        resolved = True
+                        break
                     cfun = proj.cfun
                     if cfun is not None:
                         cfun_cls = type(cfun).__name__
@@ -774,20 +1019,20 @@ def _resolve_named_params(network_set, params):
             if resolved:
                 continue
 
-        # Model param: "subnet.param" — only if param doesn't match
-        # a known cfun attribute for any projection of that subnet.
+        # Model param: "subnet.param" (never misclassify dotted sub-paths such
+        # as "subnet.stim.bad.scale" as a model parameter).
         if "." in key:
-            parts = key.split(".", 1)
-            if len(parts) == 2 and any(sn.name == parts[0] for sn in network_set.subnets):
-                sname, param = parts
+            sname, param = key.split(".", 1)
+            if sname in subnet_by_name and "." not in param:
                 sweep_descriptor.append({"type": "model", "subnet": sname, "param": param})
                 continue
 
         raise ValueError(
             f"Cannot resolve sweep parameter '{key}'. Use 'coupling_scale', "
-            f"'{{proj}}.{{attr}}', or '{{subnet}}.{{param}}'. "
-            f"Projections: {[lookup for lookup, _, _ in all_projs]}. "
-            f"Subnets: {[sn.name for sn in network_set.subnets]}."
+            f"'{{proj}}.{{attr}}', '{{proj}}.scale', '{{subnet}}.{{param}}', "
+            f"or '{{subnet}}.stim.{{idx}}.scale'. "
+            f"Projections: {[sorted(aliases)[0] for aliases, _, _ in all_projs]}. "
+            f"Subnets: {[sn.name for sn in subnets]}."
         )
 
     return sweep_descriptor, sweep_values

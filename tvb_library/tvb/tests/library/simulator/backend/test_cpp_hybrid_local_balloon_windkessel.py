@@ -26,8 +26,7 @@ The contract under test:
   rejected all-region/all-lane window close commits nothing. These are native
   recorder-set and window-close atomicity statements, not whole-simulator
   rollback: neural state, delays and RNG may already have advanced.
-* Classic Simulator execution, the Numba backend and BW sweeps keep their
-  explicit rejection.
+* Classic Simulator execution and BW sweeps keep their explicit rejection.
 
 ``NOMINAL_PARAMETERS`` is the shared nominal hemodynamic set, not a fitted
 population estimate. Oracle values come from the independent float64 reference
@@ -385,7 +384,8 @@ def test_local_bw_lane_permutation_matches_independent_width_one_controls(width)
         sim.set_opts(0, DT, 1)
         # Native Linear (model id 4), zero drift: the noise argument is an
         # explicit increment, so post-step rows are exactly controlled.
-        sim.add_subnet(3, 1, 1, 1, 4, 0, 1, k=1, dt=DT)
+        linear_mid = int(_cpp_hybrid.generic_model_table()["Linear"]["mid"])
+        sim.add_subnet(3, 1, 1, 1, linear_mid, 0, 1, k=1, dt=DT)
         sim.set_subnet_params(0, np.zeros((3, 1, lane_count), dtype=np.float32))
         sim.set_voi_specs(0, [0, 0, 0, 1, 0, 0])  # x, x-x; BW observes index 0 = x
         sim.set_subnet_state(0, np.broadcast_to(
@@ -431,7 +431,8 @@ def test_local_bw_late_lane_drive_close_failure_commits_nothing():
     increments[..., width - 1] = 1e9  # drives the last lane out of its domain
     sim = _cpp_hybrid.Sim(width)
     sim.set_opts(0, DT, 1)
-    sim.add_subnet(3, 1, 1, 1, 4, 0, 1, k=1, dt=DT)
+    linear_mid = int(_cpp_hybrid.generic_model_table()["Linear"]["mid"])
+    sim.add_subnet(3, 1, 1, 1, linear_mid, 0, 1, k=1, dt=DT)
     sim.set_subnet_params(0, np.zeros((3, 1, width), dtype=np.float32))
     sim.set_voi_specs(0, [0, 0, 0, 1, 0, 0])
     sim.set_subnet_state(0, np.broadcast_to(
@@ -699,7 +700,8 @@ def test_local_bw_native_geometry_rejects_multimode_subnet():
 
     sim = _cpp_hybrid.Sim(1)
     sim.set_opts(0, DT, 1)
-    sim.add_subnet(3, 1, 1, 1, 4, 0, 2, k=1, dt=DT)  # n_modes = 2
+    linear_mid = int(_cpp_hybrid.generic_model_table()["Linear"]["mid"])
+    sim.add_subnet(3, 1, 1, 1, linear_mid, 0, 2, k=1, dt=DT)  # n_modes = 2
     sim.set_subnet_params(0, np.zeros((3, 1, 1), dtype=np.float32))
     sim.set_voi_specs(0, [0, 0, 0, 1, 0, 0])
     sim.set_subnet_state(0, np.zeros((1, 3, 2, 1), dtype=np.float32))
@@ -726,12 +728,11 @@ def test_local_bw_rejects_invalid_configuration_before_native_stepping(cpp, monk
     assert calls == []
 
 
-@pytest.mark.parametrize("backend", ["python", "numba"])
-def test_local_bw_rejects_non_cpp_hybrid_simulator(backend):
+def test_local_bw_rejects_non_cpp_hybrid_simulator():
     net = _network()
     net.subnets[0].monitors = [Recorder(monitor=_monitor())]
     with pytest.raises(NotImplementedError, match="explicit C\\+\\+ hybrid backend"):
-        Simulator(nets=net, backend=backend, simulation_length=PERIOD)
+        Simulator(nets=net, backend="python", simulation_length=PERIOD)
 
 
 def test_local_bw_recorder_construction_is_supported_but_classic_bw_is_not():
@@ -755,10 +756,6 @@ def test_local_bw_keeps_global_sweep_and_topology_guards(cpp):
         be.sweep(_network(), params={}, monitor=bw)
     with pytest.raises(NotImplementedError, match="not supported in sweeps"):
         be.run_sweep(_network(), [0.0], nstep=1, monitors=[bw])
-    from tvb.simulator.backend.nb_hybrid import NbHybridBackend
-
-    with pytest.raises(NotImplementedError, match="not Numba"):
-        NbHybridBackend().run_network(_network(), 1, monitors=[bw])
 
 
 # --------------------------------------------------------------------------

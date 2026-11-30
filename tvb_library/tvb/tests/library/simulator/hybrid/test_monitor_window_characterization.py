@@ -28,7 +28,7 @@ INITIAL = np.array([[0.25, -0.5, 1.0], [2.0, -1.0, 0.5]])[..., None]
 SLOPE = np.array([1.0, -0.5])[:, None, None]
 SPATIAL = np.array([[0.75, 0.0, 0.25], [0.0, 1.0, 0.0]])
 GAIN = np.array([[1.0, -0.5, 2.0], [-2.0, 0.25, 0.5], [0.5, 0.0, -1.0]])
-ROUTES = ("classic", "python", "numba", "cpp-native", "cpp-host")
+ROUTES = ("classic", "python", "cpp-native", "cpp-host")
 REGIONAL_WINDOWS = ("TemporalAverage", "GlobalAverage", "SpatialAverage")
 HISTORICAL_CPP_REGIONAL = "superseded regional C++ behavior; baseline 2958e4f7 (Slurm 5213862)"
 
@@ -171,16 +171,15 @@ def test_public_monitor_value_and_time(route, kind, window, monkeypatch):
         ends = np.arange(1, 2 * window + 1)
     sample_steps = ends.astype(float)
     represented_steps = sample_steps.copy()
-    if kind == "TemporalAverage" or (kind == "EEG" and route != "numba"):
+    if kind in ("TemporalAverage", "EEG"):
         sample_steps -= (window - 1) / 2
         represented_steps -= window / 2
-    elif kind in ("GlobalAverage", "SpatialAverage", "EEG") and route not in ("classic", "python"):
+    elif kind in ("GlobalAverage", "SpatialAverage") and route == "cpp-native":
         sample_steps -= (window - 1) / 2
-        represented_steps -= (window / 2 if route == "cpp-native" and kind in REGIONAL_WINDOWS
-                              else (window - 1) / 2)
+        represented_steps -= window / 2
 
     np.testing.assert_array_equal(times, represented_steps * DT)
-    expected = _reduce(kind, _trajectory(sample_steps), reference=route not in ("numba", "cpp-host"))
+    expected = _reduce(kind, _trajectory(sample_steps), reference=route != "cpp-host")
     assert data.shape == expected.shape
     np.testing.assert_allclose(data, expected, atol=1e-6, rtol=0)
 
@@ -198,13 +197,11 @@ def test_public_spatial_and_eeg_preserve_constant_values(route, monkeypatch):
     for kind, (times, data) in zip(kinds, outputs):
         if route in ("classic", "python"):
             expected_times = np.array([4, 8] if kind == "SpatialAverage" else [2, 6])
-        elif route == "cpp-native":
-            expected_times = np.array([2, 6])
         else:
-            expected_times = np.array([2.5, 6.5])
+            expected_times = np.array([2, 6])
         np.testing.assert_array_equal(times, expected_times * DT)
         expected = _reduce(kind, _trajectory([0, 0], constant=True),
-                           reference=route not in ("numba", "cpp-host"))
+                           reference=route != "cpp-host")
         assert data.shape == expected.shape
         np.testing.assert_allclose(data, expected, atol=1e-6, rtol=0)
 
@@ -227,15 +224,10 @@ def test_public_eeg_observation_noise_is_at_emit_before_reference_when_supported
         assert obsnoise.calls == 0
         return
     [(times, data)] = _run(route, [_eeg(4 * DT, obsnoise=obsnoise)], 8, monkeypatch)
-    reference = route not in ("numba", "cpp-host")
-    expected = _reduce("EEG", _trajectory([2.5, 6.5]), reference=reference)
-    if route in ("classic", "python"):
-        assert obsnoise.calls == 2
-        expected += np.array([0.0, 3.0, -3.0])[None, None, :, None]
-        np.testing.assert_array_equal(times, np.array([2, 6]) * DT)
-    else:
-        assert obsnoise.calls == 0
-        np.testing.assert_array_equal(times, np.array([2.5, 6.5]) * DT)
+    expected = _reduce("EEG", _trajectory([2.5, 6.5]), reference=True)
+    assert obsnoise.calls == 2
+    expected += np.array([0.0, 3.0, -3.0])[None, None, :, None]
+    np.testing.assert_array_equal(times, np.array([2, 6]) * DT)
     assert data.shape == expected.shape
     np.testing.assert_allclose(data, expected, atol=1e-6, rtol=0)
 
@@ -265,15 +257,11 @@ def test_public_raw_companion_and_trailing_step(route, kind, merged, monkeypatch
         value_steps = time_steps = [4, 8]
     elif route in ("classic", "python"):
         value_steps, time_steps = [2.5, 6.5], [2, 6]
-    elif route == "cpp-native":
+    else:
         value_steps = [2.5, 6.5]
         time_steps = [2, 6]
-    elif kind == "GlobalAverage" or merged:
-        value_steps = time_steps = np.arange(1, 10)
-    else:
-        value_steps, time_steps = [2.5, 6.5], [2, 6]
     np.testing.assert_array_equal(times, np.asarray(time_steps) * DT)
-    expected = _reduce(kind, _trajectory(value_steps), reference=route not in ("numba", "cpp-host"))
+    expected = _reduce(kind, _trajectory(value_steps), reference=route != "cpp-host")
     assert data.shape == expected.shape
     np.testing.assert_allclose(data, expected, atol=1e-6, rtol=0)
 
@@ -289,13 +277,10 @@ def test_public_noncommensurate_projection_period(route, monkeypatch):
             _run(route, [_eeg(3.5 * DT)], 12, monkeypatch)
         return
     [(times, data)] = _run(route, [_eeg(3.5 * DT)], 12, monkeypatch)
-    if route in ("classic", "python"):
-        time_steps = np.array([1.5, 4.5, 7.5, 10.5])
-        value_steps = time_steps + 0.5
-    else:
-        value_steps = time_steps = np.array([2.5, 6.5, 10.5])
+    time_steps = np.array([1.5, 4.5, 7.5, 10.5])
+    value_steps = time_steps + 0.5
     np.testing.assert_array_equal(times, time_steps * DT)
-    expected = _reduce("EEG", _trajectory(value_steps), reference=route not in ("numba", "cpp-host"))
+    expected = _reduce("EEG", _trajectory(value_steps), reference=True)
     assert data.shape == expected.shape
     np.testing.assert_allclose(data, expected, atol=1e-6, rtol=0)
 

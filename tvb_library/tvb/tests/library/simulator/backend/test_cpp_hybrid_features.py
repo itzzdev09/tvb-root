@@ -118,7 +118,10 @@ class TestPythonFeatureSemantics:
 
         bad = np.ones((32, 2))
         bad[5, 1] = np.nan
-        assert np.isnan(feat.compute_feature(bad, "mean", use_cpp=False))
+        got_bad = feat.compute_feature(bad, "mean", use_cpp=False)
+        assert got_bad.shape == (2,)
+        assert np.isclose(got_bad[0], 1.0)
+        assert np.isnan(got_bad[1])
 
         empty = np.empty((0, 2))
         assert np.isnan(feat.compute_feature(empty, "mean", use_cpp=False))

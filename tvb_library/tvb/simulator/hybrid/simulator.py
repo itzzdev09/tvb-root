@@ -29,7 +29,7 @@ Top-level simulator for hybrid network models
 
 ``Simulator`` owns a ``NetworkSet`` and a list of TVB ``Monitor`` objects.  It
 validates integration time steps across subnetworks (uniform for the Python
-backend; integer-multiple multirate for compiled Numba/C++ backends), wires up
+backend; integer-multiple multirate for the compiled C++ backend), wires up
 the monitors, and executes the simulation loop.
 
 Typical usage::
@@ -68,12 +68,16 @@ class Simulator(t.HasTraits):
     simulation_length : float
         Total simulation time in milliseconds
     backend : str, default="python"
-        Execution backend: ``"python"`` (pure Python ``NetworkSet.step``),
-        ``"numba"`` (JIT-compiled ``NbHybridBackend``), or ``"cpp"`` (SIMD
-        C++ ``CppHybridBackend``).
+        Execution backend: ``"python"`` (pure Python ``NetworkSet.step``)
+        or ``"cpp"`` (SIMD C++ ``CppHybridBackend``).
+    rng_mode : str, default="numpy"
+        Stochastic noise RNG mode: ``"numpy"`` (parity with NumPy's
+        ``RandomState``) or ``"philox"`` (fast C++ Philox4x32-10 PRNG;
+        requires ``backend="cpp"``).
     """
 
-    _BACKEND_OPTIONS = ("python", "numba", "cpp")
+    _BACKEND_OPTIONS = ("python", "cpp")
+    _RNG_MODE_OPTIONS = ("numpy", "philox")
 
     nets: NetworkSet = t.Attr(NetworkSet)
     monitors: List[Monitor] = t.List(of=Monitor)
@@ -81,10 +85,22 @@ class Simulator(t.HasTraits):
 
     def __init__(self, **kwargs):
         backend = kwargs.pop("backend", "python")
+        if backend == "numba":
+            raise ValueError(
+                "backend='numba' has been retired; use backend='cpp' "
+                "(or backend='python')."
+            )
         if backend not in self._BACKEND_OPTIONS:
             raise ValueError(
                 f"backend must be one of {self._BACKEND_OPTIONS}, got {backend!r}"
             )
+        rng_mode = kwargs.pop("rng_mode", "numpy")
+        if rng_mode not in self._RNG_MODE_OPTIONS:
+            raise ValueError(
+                f"rng_mode must be one of {self._RNG_MODE_OPTIONS}, got {rng_mode!r}"
+            )
+        if rng_mode == "philox" and backend != "cpp":
+            raise ValueError("rng_mode='philox' requires backend='cpp'")
         if backend == "cpp":
             try:
                 from tvb.simulator.backend.cpp_hybrid import CppHybridBackend  # noqa: F401
@@ -94,6 +110,7 @@ class Simulator(t.HasTraits):
                     "(Python >= 3.12 or WASM build with '_cpp_hybrid')."
                 ) from exc
         self.backend = backend
+        self.rng_mode = rng_mode
         super().__init__(**kwargs)
         self.validate_dts()
         self.validate_vois()
@@ -131,7 +148,7 @@ class Simulator(t.HasTraits):
 
         For ``backend == "python"``, every subnetwork must share the same
         ``dt`` as the first subnetwork (``NetworkSet.step`` is single-rate).
-        For compiled backends (``"numba"``, ``"cpp"``), each subnetwork's
+        For the compiled backend (``"cpp"``), each subnetwork's
         ``dt`` must be an integer multiple of the smallest ``dt`` across
         subnetworks (``self._dt0``).  All global monitors are then configured
         with ``self._dt0`` and ``voi = slice(None)``.
@@ -254,8 +271,6 @@ class Simulator(t.HasTraits):
         initial_conditions = kwargs.pop("initial_conditions", None)
         random_state = kwargs.pop("random_state", None)
 
-        if self.backend == "numba":
-            return self._run_numba(initial_conditions, random_state)
         if self.backend == "cpp":
             return self._run_cpp(initial_conditions, random_state)
         return self._run_python(initial_conditions, random_state)
@@ -297,14 +312,6 @@ class Simulator(t.HasTraits):
                         mx.append(maybe_tx[1])
         return [(np.array(t), np.array(x)) for t, x in zip(mts, mxs)]
 
-    def _run_numba(self, initial_conditions=None, random_state=None):
-        """Run simulation using the NbHybridBackend."""
-        from tvb.simulator.backend.nb_hybrid import NbHybridBackend
-
-        return self._run_compiled_backend(
-            NbHybridBackend(), initial_conditions, random_state
-        )
-
     def _run_cpp(self, initial_conditions=None, random_state=None):
         """Run simulation using the CppHybridBackend."""
         from tvb.simulator.backend.cpp_hybrid import CppHybridBackend
@@ -314,13 +321,13 @@ class Simulator(t.HasTraits):
         )
 
     def _run_compiled_backend(self, be, initial_conditions=None, random_state=None):
-        """Run simulation using a compiled hybrid backend."""
+        """Run simulation using the compiled C++ hybrid backend."""
         x = self._resolve_ics(initial_conditions, random_state)
         ics = list(x)
         nstep = int(math.ceil(self.simulation_length / self._dt0))
 
         has_recorders = any(sn.monitors for sn in self.nets.subnets)
-        if self.backend == "cpp" and has_recorders:
+        if has_recorders:
             subnet_monitors = {
                 sn.name: [rec.monitor for rec in sn.monitors]
                 for sn in self.nets.subnets
@@ -332,50 +339,30 @@ class Simulator(t.HasTraits):
                 monitors=self.monitors if self.monitors else None,
                 initial_states=ics,
                 subnet_monitors=subnet_monitors,
+                rng_mode=self.rng_mode,
             )
             result = self._reassemble_monitor_outputs(raw) if self.monitors else []
             self._populate_subnet_recorders(subnet_results)
             return result
 
-        saved_rng_states = None
-        if self.monitors and has_recorders:
-            from tvb.simulator.integrators import IntegratorStochastic
-
-            saved_rng_states = [
-                (
-                    sn.scheme.noise.random_stream,
-                    sn.scheme.noise.random_stream.get_state(),
-                )
-                for sn in self.nets.subnets
-                if isinstance(sn.scheme, IntegratorStochastic)
-            ]
-
-        result = []
         if self.monitors:
             raw = be.run_network(
                 self.nets,
                 nstep=nstep,
                 monitors=self.monitors,
                 initial_states=ics,
+                rng_mode=self.rng_mode,
             )
-            result = self._reassemble_monitor_outputs(raw)
+            return self._reassemble_monitor_outputs(raw)
 
-        if has_recorders:
-            if saved_rng_states is not None:
-                for stream, state in saved_rng_states:
-                    stream.set_state(state)
-            raw_steps = be.run_network(
-                self.nets,
-                nstep=nstep,
-                chunk_size=1,
-                initial_states=ics,
-            )
-            self._record_subnet_monitors(raw_steps, nstep)
-        elif not self.monitors:
-            # No monitors or recorders: run and return empty list (matching Python path)
-            be.run_network(self.nets, nstep=nstep, initial_states=ics)
-
-        return result
+        # No monitors or recorders: run and return empty list (matching Python path)
+        be.run_network(
+            self.nets,
+            nstep=nstep,
+            initial_states=ics,
+            rng_mode=self.rng_mode,
+        )
+        return []
 
     def _populate_subnet_recorders(self, subnet_results):
         """Populate per-subnetwork Recorder buffers from single-pass C++ outputs."""
@@ -477,29 +464,3 @@ class Simulator(t.HasTraits):
                     node_off += nn
             result.append((t, data))
         return result
-
-    def _record_subnet_monitors(self, raw_steps, nstep):
-        """Feed per-subnetwork Recorder instances from chunk_size=1 raw outputs."""
-        from tvb.simulator.monitors import (
-            AfferentCoupling,
-            AfferentCouplingTemporalAverage,
-        )
-
-        for si, sn in enumerate(self.nets.subnets):
-            if not sn.monitors:
-                continue
-            _, tavg, ctavg = raw_steps[si]
-            k_j = max(1, int(round(float(sn.scheme.dt) / self._dt0)))
-            for step in range(1, nstep + 1):
-                if step % k_j != 0:
-                    continue
-                sn_step = step // k_j
-                for rec in sn.monitors:
-                    if isinstance(
-                        rec.monitor,
-                        (AfferentCoupling, AfferentCouplingTemporalAverage),
-                    ):
-                        sample = ctavg[step - 1]
-                    else:
-                        sample = tavg[step - 1]
-                    rec.record(sn_step, sample)

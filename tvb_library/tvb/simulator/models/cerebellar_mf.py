@@ -538,16 +538,6 @@ class CerebellarMF(ModelNumbaDfun):
         label="Coupling terms",
         default=["mossy", "parallel"])
 
-    # nb-hybrid: use custom CerebellarMF Mako template — do NOT add state_variable_dfuns
-    _nb_hybrid_custom_template = "nb-cerebellar-dfun.py.mako"
-
-    @property
-    def _nb_hybrid_runtime_parameter_names(self):
-        """Parameters that the custom Numba dfun indexes per node."""
-        static = {"P_grc", "P_goc", "P_mli", "P_pc",
-                  "use_legacy_goc_e_e", "add_noise_mli_pc"}
-        return [name for name in self.parameter_names if name not in static]
-
     parameter_names = List(
         of=str,
         label="List of parameters for this model",

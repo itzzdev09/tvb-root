@@ -44,7 +44,6 @@
 //        KMON_GLOBAL_AVG = 6,    // GlobalAverage (node mean + istep temporal avg)
 //        KMON_SPATIAL_AVG = 7,   // SpatialAverage (dense/CSR or compact + istep temporal avg)
 //        KMON_PROJECTION = 8,    // Projection / EEG / MEG / iEEG (gain @ x - ref_vec + istep avg)
-//        KMON_BOLD_BW = 9,       // SIMD Balloon-Windkessel ODE [s, f, v, q] across W lanes
 //        KMON_BOLD_BW_STREAM = 10,  // global held-drive stream (per region/lane, master clock)
 //        KMON_BOLD_BW_LOCAL = 11    // local Recorder held-drive window, per region and lane
 //      };
@@ -55,8 +54,6 @@
 //                        voi={}, cadence_K=1, midpoint_time=false)
 //        configure_bold(slot, istep, interim_istep, stock_steps, k1v0,
 //                       first_order, dt, n_src_v, n_node, voi, hrf, cadence_K=1)
-//        configure_bold_bw(slot, istep, dt, n_src_v, n_node, voi={},
-//                          bw_dt=0.0f, bw_params_10=nullptr, cadence_K=1)
 //        configure_bw_local(slot, istep, dt, n_node, observed_voi,
 //                          baseline, scale, params, cadence_K=1)
 //                          // local Recorder window: one observed VOI, a
@@ -266,7 +263,6 @@ enum KMonKind {
   KMON_GLOBAL_AVG = 6,
   KMON_SPATIAL_AVG = 7,
   KMON_PROJECTION = 8,
-  KMON_BOLD_BW = 9,
   KMON_BOLD_BW_STREAM = 10,  // staged global-only stream, not the endpoint monitor
   KMON_BOLD_BW_LOCAL = 11    // local Recorder window, per region and per lane
 };
@@ -296,7 +292,6 @@ struct KMonState {
   uint32_t interim_count = 0;
   std::vector<float> stock;
   uint32_t stock_pos = 0;
-  std::vector<float> bw_state;
   std::vector<BwStreamRegion> bw_regions;
   uint32_t bw_drive_count = 0;
 };
@@ -337,25 +332,6 @@ struct kmon {
     std::vector<float> stock;   // (stock_steps, n_out_v, n_node, W)
     uint32_t stock_pos = 0;
   } hrf_bold;
-
-  // KMON_BOLD_BW (legacy float32 Forward-Euler) persistent state & parameters
-  // bw_params layout: [rtau_s, rtau_f, rtau_o, ra, e0, re0, k1, k2, k3, V0]
-  struct LegacyBwEulerState {
-    float bw_dt = 0.0f;           // if <= 0, uses (float)dt
-    float bw_params[10] = {
-        1.0f / 0.65f,                  // rtau_s
-        1.0f / 0.41f,                  // rtau_f
-        1.0f / 0.98f,                  // rtau_o
-        1.0f / 0.32f,                  // ra
-        0.4f,                          // e0
-        1.0f / 0.4f,                   // re0
-        4.3f * 40.3f * 0.4f * 0.04f,   // k1
-        0.5f * 25.0f * 0.4f * 0.04f,   // k2
-        1.0f - 0.5f,                   // k3
-        4.0f                           // V0
-    };
-    std::vector<float> bw_state;  // (n_out_v, 4, n_node, W): [s, f, v, q]
-  } legacy_bw;
 
   // KMON_BOLD_BW_STREAM & KMON_BOLD_BW_LOCAL shared held-drive / RK4 engine
   struct BwWindowState {
@@ -412,9 +388,6 @@ struct kmon {
            hrf_bold.k1v0 == o.hrf_bold.k1v0 &&
            hrf_bold.first_order == o.hrf_bold.first_order &&
            hrf_bold.hrf == o.hrf_bold.hrf &&
-           legacy_bw.bw_dt == o.legacy_bw.bw_dt &&
-           std::equal(legacy_bw.bw_params, legacy_bw.bw_params + 10,
-                      o.legacy_bw.bw_params) &&
            spatial.n_areas == o.spatial.n_areas &&
            spatial.n_nodes == o.spatial.n_nodes &&
            spatial.compact == o.spatial.compact &&
@@ -552,29 +525,6 @@ struct kmon {
                         "Recorder complete window");
   }
 
-  void init_default_bw_params() {
-    const float tau_s = 0.65f, tau_f = 0.41f, tau_o = 0.98f, alpha = 0.32f;
-    const float e0 = 0.4f, eps = 0.5f, nu_0 = 40.3f, r_0 = 25.0f, te = 0.04f;
-    legacy_bw.bw_params[0] = 1.0f / tau_s;
-    legacy_bw.bw_params[1] = 1.0f / tau_f;
-    legacy_bw.bw_params[2] = 1.0f / tau_o;
-    legacy_bw.bw_params[3] = 1.0f / alpha;
-    legacy_bw.bw_params[4] = e0;
-    legacy_bw.bw_params[5] = 1.0f / e0;
-    legacy_bw.bw_params[6] = 4.3f * nu_0 * e0 * te;
-    legacy_bw.bw_params[7] = eps * r_0 * e0 * te;
-    legacy_bw.bw_params[8] = 1.0f - eps;
-    legacy_bw.bw_params[9] = 4.0f;
-  }
-
-  void set_bw_params(const float *params_10) {
-    if (params_10 == nullptr) {
-      init_default_bw_params();
-    } else {
-      for (int i = 0; i < 10; i++) legacy_bw.bw_params[i] = params_10[i];
-    }
-  }
-
   void set_spatial_mean(const float *sm, int n_areas_, int n_nodes_) {
     if (n_areas_ < 0 || n_nodes_ < 0)
       throw std::runtime_error("kmon: negative spatial_mean dimension");
@@ -648,6 +598,10 @@ struct kmon {
                        int n_src_v, int n_space, int n_modes_ = 1,
                        const std::vector<int> &voi_ = {},
                        uint32_t cadence_K_ = 1, bool midpoint_time_ = false) {
+    if (kind_ != KMON_RAW && kind_ != KMON_SUBSAMPLE && kind_ != KMON_TAVG &&
+        kind_ != KMON_CTAVG && kind_ != KMON_GLOBAL_AVG &&
+        kind_ != KMON_SPATIAL_AVG && kind_ != KMON_PROJECTION)
+      throw std::runtime_error("kmon::configure_basic: unknown monitor kind");
     slot = slot_;
     kind = kind_;
     istep = std::max(1, istep_);
@@ -706,42 +660,6 @@ struct kmon {
     hrf_bold.stock_pos = 0;
     accum.clear();
     accum_count = 0;
-  }
-
-  void configure_bold_bw(int slot_, int istep_, double dt_, int n_src_v,
-                         int n_node, const std::vector<int> &voi_ = {},
-                         float bw_dt_ = 0.0f,
-                         const float *bw_params_10 = nullptr,
-                         uint32_t cadence_K_ = 1) {
-    slot = slot_;
-    kind = KMON_BOLD_BW;
-    istep = std::max(1, istep_);
-    cadence_K = std::max<uint32_t>(1u, cadence_K_);
-    dt = dt_;
-    legacy_bw.bw_dt = bw_dt_;
-    set_bw_params(bw_params_10);
-    voi = voi_;
-    if (voi.empty() && n_src_v > 0) {
-      voi.resize((size_t)n_src_v);
-      for (int i = 0; i < n_src_v; i++) voi[(size_t)i] = i;
-    }
-    n_out_v = voi.empty() ? n_src_v : (int)voi.size();
-    n_out_space = n_node;
-    n_out_modes = 1;
-    legacy_bw.bw_state.resize((size_t)n_out_v * 4u * (size_t)n_node * (size_t)W);
-    reset_bw_state(n_node);
-    accum.clear();
-    accum_count = 0;
-  }
-
-  void reset_bw_state(int n_node) {
-    const size_t nw = (size_t)n_node * (size_t)W;
-    legacy_bw.bw_state.resize((size_t)n_out_v * 4u * nw);
-    for (int v = 0; v < n_out_v; v++) {
-      float *base = legacy_bw.bw_state.data() + (size_t)v * 4u * nw;
-      std::fill(base + 0u * nw, base + 1u * nw, 0.0f);  // s = 0
-      std::fill(base + 1u * nw, base + 4u * nw, 1.0f);  // f = 1, v = 1, q = 1
-    }
   }
 
   void reserve_local_window(uint64_t tick, uint64_t end_tick) {
@@ -1145,76 +1063,6 @@ struct kmon {
                        "Recorder complete window");
         return;
       }
-      case KMON_BOLD_BW: {
-        n_out_space = n_node;
-        n_out_modes = 1;
-        const size_t nw = (size_t)n_node * (size_t)W;
-        if (legacy_bw.bw_state.size() != (size_t)L * 4u * nw) {
-          reset_bw_state(n_node);
-        }
-        const float h = (legacy_bw.bw_dt > 0.0f) ? legacy_bw.bw_dt : (float)dt;
-        const float rtau_s = legacy_bw.bw_params[0];
-        const float rtau_f = legacy_bw.bw_params[1];
-        const float rtau_o = legacy_bw.bw_params[2];
-        const float ra     = legacy_bw.bw_params[3];
-        const float e0     = legacy_bw.bw_params[4];
-        const float re0    = legacy_bw.bw_params[5];
-        const float k1     = legacy_bw.bw_params[6];
-        const float k2     = legacy_bw.bw_params[7];
-        const float k3     = legacy_bw.bw_params[8];
-        const float V0     = legacy_bw.bw_params[9];
-        const float one_m_e0 = 1.0f - e0;
-
-        for (int v = 0; v < L; v++) {
-          const int rv = all_voi ? v : voi[(size_t)v];
-          const float *sv = src + (size_t)rv * nw;
-          float *bbase = legacy_bw.bw_state.data() + (size_t)v * 4u * nw;
-          float *bs = bbase + 0u * nw;
-          float *bf = bbase + 1u * nw;
-          float *bv = bbase + 2u * nw;
-          float *bq = bbase + 3u * nw;
-#pragma omp simd
-          for (size_t k = 0; k < nw; k++) {
-            const float x_in = sv[k];
-            const float s = bs[k];
-            const float f = bf[k];
-            const float vv = bv[k];
-            const float q = bq[k];
-            const float v_ra = std::pow(vv, ra);
-            const float ds = x_in - rtau_s * s - rtau_f * (f - 1.0f);
-            const float df = s;
-            const float dv = rtau_o * (f - v_ra);
-            const float dq =
-                rtau_o * (f * (1.0f - std::pow(one_m_e0, 1.0f / f)) * re0 -
-                          v_ra * (q / vv));
-            bs[k] = s + h * ds;
-            bf[k] = f + h * df;
-            bv[k] = vv + h * dv;
-            bq[k] = q + h * dq;
-          }
-        }
-        if (m_step % (uint64_t)istep == 0u) {
-          t_out.push_back((double)m_step * dt);
-          const size_t plane = (size_t)L * nw;
-          const size_t old_sz = d_out.size();
-          d_out.resize(old_sz + plane);
-          float *out_ptr = d_out.data() + old_sz;
-          for (int v = 0; v < L; v++) {
-            const float *bbase = legacy_bw.bw_state.data() + (size_t)v * 4u * nw;
-            const float *bv = bbase + 2u * nw;
-            const float *bq = bbase + 3u * nw;
-            float *od = out_ptr + (size_t)v * nw;
-#pragma omp simd
-            for (size_t k = 0; k < nw; k++) {
-              const float vv = bv[k];
-              const float q = bq[k];
-              od[k] = V0 * (k1 * (1.0f - q) + k2 * (1.0f - q / vv) +
-                            k3 * (1.0f - vv));
-            }
-          }
-        }
-        return;
-      }
       default:
         throw std::runtime_error("kmon::step_one: unknown monitor kind");
     }
@@ -1236,7 +1084,6 @@ struct kmon {
     st.interim_count = hrf_bold.interim_count;
     st.stock = hrf_bold.stock;
     st.stock_pos = hrf_bold.stock_pos;
-    st.bw_state = legacy_bw.bw_state;
     st.bw_regions = bw.regions;
     st.bw_drive_count = bw.drive_count;
     return st;
@@ -1302,7 +1149,7 @@ struct kmon {
         st.n_out_modes != n_out_modes)
       throw std::runtime_error(std::string(label) + "incompatible sibling snapshot geometry");
     if (st.accum.size() != accum.size() || st.interim.size() != hrf_bold.interim.size() ||
-        st.stock.size() != hrf_bold.stock.size() || st.bw_state.size() != legacy_bw.bw_state.size())
+        st.stock.size() != hrf_bold.stock.size())
       throw std::runtime_error(std::string(label) + "incompatible sibling snapshot buffers");
 
     // Legacy monitors advance their own clocks, and legacy averages close on
@@ -1334,7 +1181,6 @@ struct kmon {
     hrf_bold.interim_count = st.interim_count;
     hrf_bold.stock.swap(st.stock);
     hrf_bold.stock_pos = st.stock_pos;
-    legacy_bw.bw_state.swap(st.bw_state);
     bw.regions.swap(st.bw_regions);
     bw.drive_count = st.bw_drive_count;
     begin_call();
@@ -1354,8 +1200,6 @@ struct kmon {
       throw std::runtime_error("kmon::import_state: interim size mismatch");
     if (!hrf_bold.stock.empty() && st.stock.size() != hrf_bold.stock.size())
       throw std::runtime_error("kmon::import_state: stock size mismatch");
-    if (!legacy_bw.bw_state.empty() && st.bw_state.size() != legacy_bw.bw_state.size())
-      throw std::runtime_error("kmon::import_state: bw_state size mismatch");
 
     n_out_v = st.n_out_v;
     n_out_space = st.n_out_space;
@@ -1368,7 +1212,6 @@ struct kmon {
     hrf_bold.interim_count = st.interim_count;
     hrf_bold.stock = st.stock;
     hrf_bold.stock_pos = st.stock_pos;
-    legacy_bw.bw_state = st.bw_state;
   }
 
  private:

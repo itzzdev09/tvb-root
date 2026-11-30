@@ -72,7 +72,7 @@ CPH_NOINLINE static void cfun_pre(int id, float *v,
     break;
   case 5:  // HyperbolicTangent: a*(1+tanh((b*v0-midpoint)/sigma))
     for (int i = 0; i < W; i++)
-      // param order (nb_hybrid attr map): a=0, midpoint=1, sigma=2, b=3
+      // param order (HybridLegacy attr map): a=0, midpoint=1, sigma=2, b=3
       v[0 * W + i] = (float)((double)p[0 * W + i] *
                      (1.0 + tanh(((double)p[3 * W + i] * (double)v[0 * W + i] -
                                   (double)p[1 * W + i]) /
@@ -165,7 +165,7 @@ template <int W> struct proj {
     float *out = tgt.c.data() + (size_t)tgt_cvar * nn * nmt * W;
     // globalT (PreSigmoidal dynamic, globalT=1): mean of the delayed
     // threshold (second source cvar) over ALL projection edges, per source
-    // mode — matches nb_hybrid's PreSigmoidal.pre() global-threshold path.
+    // mode — matches HybridLegacy PreSigmoidal.pre() global-threshold path.
     // Check all SIMD lanes so mixed globalT sweeps (e.g. lane 0 = 0, lane k = 1)
     // compute gthr whenever any lane enables globalT.
     bool any_gT = false;

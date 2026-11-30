@@ -4,8 +4,6 @@
 Lowers the Python/NumPy hybrid implementation into tight, SIMD-enabled C++
 with the simulation control flow in C++ (no monolithic static codegen).
 Python keeps control of the simulation; data arrays stay in NumPy float32.
-
-Mirrors the :class:`~tvb.simulator.backend.nb_hybrid.NbHybridBackend` API.
 """
 
 from __future__ import annotations
@@ -37,6 +35,7 @@ _GEN_IDS = {}        # model class name -> generic id
 _GEN_META = {}       # model class name -> emit_sources metadata (runtime lib)
 _BUILTIN_TABLE = None  # built-in (build-time) generic model table, or None
 from tvb.simulator.backend.hybrid_common import (
+    SweepResult,
     _CFUN_PARAM_ATTRS,
     _cfun_type,
     _apply_monitors,
@@ -82,7 +81,7 @@ __all__ = [
 ]
 
 # cfun dispatch ids (must match _core.cpp); variants are resolved via
-# nb_hybrid._cfun_type so classic/legacy and static/dynamic forms dispatch
+# hybrid_common._cfun_type so classic/legacy and static/dynamic forms dispatch
 # to distinct C++ implementations.
 _CFUN_TYPE_IDS = {
     "none": -1,
@@ -100,35 +99,14 @@ _CPP_CFUN_PARAM_ATTRS = dict(_CFUN_PARAM_ATTRS)
 _CPP_CFUN_PARAM_ATTRS["PreSigmoidal"] = (
     _CFUN_PARAM_ATTRS["PreSigmoidal"] + [("globalT", 5)])
 _PASSTHROUGH_CFUN = -1  # no cfun: plain weighted sum
-# model dispatch ids (must match _core.cpp)
+# model dispatch ids for the 3 remaining hand-written kernels (must match _core.cpp)
 _MODEL_IDS = {
-    "MontbrioPazoRoxin": 0, "Generic2dOscillator": 1, "Kuramoto": 2,
-    "SupHopf": 3, "Linear": 4, "ReducedWongWang": 5, "WilsonCowan": 6,
-    "JansenRit": 7, "Epileptor": 8, "Epileptor2D": 9,
-    "ZerlautAdaptationFirstOrder": 10, "ZerlautAdaptationSecondOrder": 11,
+    "ZerlautAdaptationFirstOrder": 10,
+    "ZerlautAdaptationSecondOrder": 11,
     "CerebellarMF": 12,
 }
-# per-model parameter attribute order (must match the C++ dfuns; this is the
-# nb_hybrid gufunc argument order for each model)
-_MODEL_PARM_NAMES = {
-    "MontbrioPazoRoxin": ["tau", "I", "Delta", "J", "eta", "cr", "cv"],
-    "Generic2dOscillator": ["tau", "I", "a", "b", "c", "d", "e", "f", "g",
-                            "beta", "alpha", "gamma"],
-    "Kuramoto": ["omega"],
-    "SupHopf": ["a", "omega"],
-    "Linear": ["gamma"],
-    "ReducedWongWang": ["a", "b", "d", "gamma", "tau_s", "w", "J_N", "I_o"],
-    "WilsonCowan": ["c_ee", "c_ei", "c_ie", "c_ii", "tau_e", "tau_i", "a_e",
-                    "b_e", "c_e", "theta_e", "a_i", "b_i", "c_i", "theta_i",
-                    "r_e", "r_i", "k_e", "k_i", "P", "Q", "alpha_e",
-                    "alpha_i", "shift_sigmoid"],
-    "JansenRit": ["nu_max", "r", "v0", "a", "a_1", "a_2", "a_3", "a_4",
-                  "A", "b", "B", "J", "mu"],
-    "Epileptor": ["x0", "Iext", "Iext2", "a", "b", "slope", "tt", "Kvf",
-                  "c", "d", "r", "Ks", "Kf", "aa", "bb", "tau", "modification"],
-    "Epileptor2D": ["x0", "Iext", "a", "b", "slope", "c", "d", "r", "Kvf",
-                    "Ks", "tt", "modification"],
-}
+# per-model parameter attribute order for hand-written kernels (must match C++)
+_MODEL_PARM_NAMES = {}
 _MODEL_ZERLAUT_BASE = [
     "g_L", "E_L_e", "E_L_i", "C_m", "b_e", "a_e", "b_i", "a_i",
     "tau_w_e", "tau_w_i", "E_e", "E_i", "Q_e", "Q_i", "tau_e", "tau_i",
@@ -143,8 +121,8 @@ _MODEL_PARM_NAMES["ZerlautAdaptationFirstOrder"] = (
 _MODEL_PARM_NAMES["ZerlautAdaptationSecondOrder"] = (
     list(_MODEL_ZERLAUT_BASE) + ["S_i"] + list(_MODEL_ZERLAUT_POLY))
 
-# CerebellarMF: runtime (per-node) parameters in nb_hybrid template order
-# (_nb_hybrid_runtime_parameter_names), then the polynomial coefficients
+# CerebellarMF: runtime (per-node) parameters in C++ kernel order,
+# then the polynomial coefficients
 # expanded per index (P_<pop>:i read element i of the base array), then the
 # two mode flags. Must match the CRBL param indexing in _core.cpp.
 _MODEL_CRBL_RUNTIME = [
@@ -178,7 +156,7 @@ _MODEL_PARM_NAMES["CerebellarMF"] = (
 
 
 def _squeeze_lane(a):
-    """Drop a trailing singleton SIMD-lane dim (nb_hybrid keeps 3-dim states)."""
+    """Drop a trailing singleton SIMD-lane dim (keep 3-dim states)."""
     if a.ndim == 4 and a.shape[-1] == 1:
         return a[..., 0]
     return a
@@ -291,121 +269,6 @@ class NetworkAnalysis:
         return self.subnets
 
 
-@dataclasses.dataclass
-class SweepResult:
-    """Sweep results, including optional fractional BW streams.
-
-    ``bw_global`` and each value of ``bw_local`` are ``(times, data)`` pairs.
-    Times are physical midpoint milliseconds; data axes are sweep row, time,
-    VOI, node, mode. Multi-source global nodes are canonical; single-source
-    global and local nodes retain source order. BW grids are independent of
-    the legacy ``times`` field and incomplete periods are not emitted.
-    """
-
-    tavg: dict = dataclasses.field(default_factory=dict)
-    merged_tavg: np.ndarray = None
-    ctavg: dict = dataclasses.field(default_factory=dict)
-    times: np.ndarray = None
-    sweep_values: np.ndarray = None
-    snapshot: Optional[dict] = None
-    backend: str = ""
-    elapsed: float = 0.0
-    raw: Optional[dict] = None
-    bold: Optional[dict] = None
-    param_keys: Optional[list] = None
-    online_features: Optional[dict] = None
-    bw_global: Optional[tuple] = None
-    bw_local: dict = dataclasses.field(default_factory=dict)
-
-    # --- notebook sugar --------------------------------------------------
-    def squeezed(self, subnet=None):
-        """(sweep, time, svar, node) view for one subnet (or the merged).
-
-        The trailing ``[..., 1]`` lane axis is dropped; ``subnet`` selects a
-        named subnet, defaulting to the merged table for multi-subnet nets.
-        """
-        if subnet is None:
-            return np.asarray(self.merged_tavg)[..., 0]
-        return np.asarray(self.tavg[subnet])[..., 0]
-
-    def ts(self, svar=0, subnet=None):
-        """(sweep, node, time) time series for one state variable.
-
-        Convenience for feeding straight to :func:`features` / feature
-        computation: time is moved to the last axis.
-        """
-        a = self.squeezed(subnet)                      # (sweep, time, svar, node)
-        return np.moveaxis(a[:, :, svar, :], 1, -1)    # (sweep, node, time)
-
-    def to_dataframe(self, svar=0, subnet=None, average_time=True):
-        """pandas DataFrame, one row per sweep member.
-
-        Columns are the swept parameters then per-node values of ``svar``
-        (time-averaged by default, as ``{node}``).  Requires pandas.
-        """
-        import pandas as pd
-        sv = np.asarray(self.sweep_values)
-        if sv.ndim == 1:
-            sv = sv[:, None]
-        n = sv.shape[0]
-        keys = self.param_keys or [f"param{i}" for i in range(sv.shape[1])]
-        data = {k: sv[:, j] for j, k in enumerate(keys)}
-        a = self.squeezed(subnet)              # (sweep, time, svar, node)
-        va = a[:, :, svar, :]
-        for node in range(va.shape[2]):
-            col = va[:, :, node]
-            data[str(node)] = col.mean(axis=1) if average_time else col[:, -1]
-        return pd.DataFrame(data, index=range(n))
-
-    def features(self, feature_names, svar=0, subnet=None, fs=1.0, **params):
-        """Compute data-features over the per-sweep time series.
-
-        Returns a dict ``{feature: (n_sweep, n_node) ndarray}`` computed over
-        the time axis of ``svar`` for every sweep member -- ideal for
-        sweeping a parameter and plotting each feature against it.
-        """
-        from . import features as _feat
-        out = {}
-        remaining = []
-        # Fast path: reuse Tier-1 online streaming features if already computed.
-        onl_src = None
-        if self.online_features is not None and not params.get("indices"):
-            if subnet is not None and subnet in self.online_features:
-                onl_src = self.online_features[subnet]
-            elif subnet is None and len(self.online_features) == 1:
-                onl_src = next(iter(self.online_features.values()))
-        order_req = int(params.get("order", 4))
-        for k in feature_names:
-            if (onl_src is not None and isinstance(k, str) and k in onl_src
-                    and (k != "moments" or order_req == 4)):
-                arr = onl_src[k]
-                if k == "moments":
-                    out[k] = arr[:, :, svar, :].transpose(1, 0, 2)
-                else:
-                    out[k] = arr[:, svar, :]
-            else:
-                remaining.append(k)
-        if not remaining:
-            return out
-
-        ts = self.ts(svar=svar, subnet=subnet)   # (sweep, node, time)
-        str_feats = [k for k in remaining if isinstance(k, str)]
-        call_feats = [k for k in remaining if not isinstance(k, str)]
-        if str_feats:
-            # Batch C++ path over (time, sweep, node)
-            ts_t = np.moveaxis(ts, -1, 0)        # (time, sweep, node)
-            for k, val in _feat.compute_features(
-                    ts_t, str_feats, fs=fs, **params):
-                out[k] = np.asarray(val, dtype=np.float64)
-        for k in call_feats:
-            res = np.empty(ts.shape[:2], dtype=np.float64)
-            for si in range(ts.shape[0]):
-                cur = np.moveaxis(ts[si], -1, 0)     # (time, node)
-                res[si] = _feat.compute_feature(cur, k, fs=fs, **params)
-            out[k] = res
-        return out
-
-
 class CompiledCppSim:
     """A compiled simulation for a NetworkSet; run without re-building."""
 
@@ -440,7 +303,7 @@ class CompiledCppSim:
     ):
         """Run the simulation for *nstep* steps.
 
-        Mirrors :meth:`NbHybridBackend.run`.  With no monitors returns a list
+        With no monitors returns a list
         per subnetwork of ``(times, data, ctavg)``.  With monitors returns
         ``list[monitor][subnetwork]`` of ``(times, data)``.
         When *subnet_monitors* is provided (dict ``{sn.name: [Monitor, ...]}``
@@ -705,7 +568,7 @@ class CppHybridBackend:
         self.enable_kernel_monitors = True
         self._runtime_libraries = {}
 
-    # ---- cache / misc API parity with NbHybridBackend ----
+    # ---- cache / misc helpers ----
 
     @classmethod
     def get_cache_dir(cls):
@@ -713,11 +576,15 @@ class CppHybridBackend:
         import tempfile
         from pathlib import Path
         if cls._CACHE_DIR is None:
-            d = os.environ.get("TVB_NHYBRID_CACHE_DIR")
-            cls._CACHE_DIR = (
-                Path(d) if d
-                else Path(tempfile.gettempdir()) / "tvb_cpp_hybrid_cache"
-            )
+            d = os.environ.get("TVB_CPP_HYBRID_CACHE_DIR")
+            if d:
+                cls._CACHE_DIR = Path(d)
+            else:
+                xdg = os.environ.get("XDG_CACHE_HOME")
+                if xdg:
+                    cls._CACHE_DIR = Path(xdg) / "tvb" / "cpp_hybrid"
+                else:
+                    cls._CACHE_DIR = Path(tempfile.gettempdir()) / "tvb_cpp_hybrid_cache"
             cls._CACHE_DIR.mkdir(parents=True, exist_ok=True)
         return cls._CACHE_DIR
 
@@ -731,13 +598,6 @@ class CppHybridBackend:
                 pass
         cls._CACHE_DIR = None
         cls._RUN_FN_CACHE.clear()
-        try:
-            # Mirror legacy cache bookkeeping only when Numba is already loaded.
-            nbh = sys.modules.get("tvb.simulator.backend.nb_hybrid")
-            if nbh is not None:
-                nbh._COMPILED_FN_CACHE.clear()
-        except Exception:
-            pass
 
     @classmethod
     def _stim_estimate_mb(cls, sn_info, nstep):
@@ -759,6 +619,13 @@ class CppHybridBackend:
         )
         from tvb.simulator.backend.hybrid_common import _validate_multi_dt
         dt0 = _validate_multi_dt(network_set)
+        v2_only, v2_reason = self._has_v2_only_model_or_topology(
+            network_set, allow_default_reduced_set=True
+        )
+        if v2_only:
+            if "cortical surface topology" in v2_reason:
+                raise NotImplementedError(v2_reason)
+            raise ValueError(v2_reason)
         for sn in network_set.subnets:
             model_name = type(sn.model).__name__
             if not self._model_supported(model_name):
@@ -783,10 +650,11 @@ class CppHybridBackend:
                 )
             if (sn.model.number_of_modes != 1
                     and type(sn.model).__name__ not in _MODEL_IDS
+                    and type(sn.model).__name__ not in _builtin_model_table()
                     and getattr(sn.model, "dfun_mode", None) != "combined"):
                 raise NotImplementedError(
-                    "Multi-mode simulation is only supported for hand-written "
-                    "or combined-mode (dfun_mode='combined') models."
+                    "Multi-mode simulation is only supported for hand-written, "
+                    "built-in generated, or combined-mode (dfun_mode='combined') models."
                 )
             if not isinstance(sn.scheme, _allowed_integrators):
                 raise NotImplementedError(
@@ -800,6 +668,11 @@ class CppHybridBackend:
                     raise NotImplementedError(
                         "CppHybridBackend only supports Additive noise."
                     )
+            if getattr(sn, "local_connectivity", None) is not None:
+                raise NotImplementedError(
+                    "Surface Subnetwork with local_connectivity requires v2 IR "
+                    "(run_network / run_ir / sweep_ir)"
+                )
             model_local_coupling = getattr(sn.scheme, "model_local_coupling", 0.0)
             if np.any(np.asarray(model_local_coupling) != 0.0):  # NOSONAR(S1244) exact zero allowed; nonzero rejected.
                 raise NotImplementedError(
@@ -851,7 +724,7 @@ class CppHybridBackend:
             n_svar = int(sn.model.nvar) if n_svar_m is None else n_svar_m
             svar_names = tuple(str(n) for n in sn.model.state_variables)
             # voi entries: (kind, a, b) with kind 0 = state var a,
-            # kind 1 = derived difference a - b (nb_hybrid parses simple
+            # kind 1 = derived difference a - b (parses simple
             # binary expressions like 'x2 - x1')
             voi = []
             for v in sn.model.variables_of_interest:
@@ -1062,11 +935,16 @@ class CppHybridBackend:
             subnets=subnets, projections=projections, dt=dt0)
 
     @classmethod
-    def _ensure_generic_dfuns(cls):
+    def _ensure_generic_dfuns(cls, model=None):
         """Generate + compile + load the runtime dfun library.
 
         Called only for a model that is neither hand-written (``_MODEL_IDS``)
         nor in the built-in table, so stock models never trigger a g++ compile.
+
+        When *model* is supplied (the normal unrecognized user-model path from
+        ``_model_key``), only that single model is compiled via
+        ``only_extra=True`` without scanning ``tvb.simulator.models``.  When
+        *model* is ``None``, falls back to full discovery excluding built-ins.
 
         The library is emitted at ``start_id = max(built-in id) + 1``, i.e. in
         an id range strictly above every built-in id, and it *excludes* the
@@ -1096,8 +974,22 @@ class CppHybridBackend:
         builtin_ids = [int(m["mid"]) for m in builtin.values()]
         start_id = (_GENERIC_BASE if not builtin_ids
                     else max(_GENERIC_BASE, max(builtin_ids)) + 1)
-        lib_path, ids, meta = dfungen.generate_lib(
-            cls.get_cache_dir(), start_id=start_id, exclude=list(builtin))
+        if model is not None:
+            svd = getattr(model, "state_variable_dfuns", None)
+            if not (isinstance(svd, dict) and svd):
+                raise NotImplementedError(
+                    f"CppHybridBackend does not support {type(model).__name__}"
+                )
+            lib_path, ids, meta = dfungen.generate_lib(
+                cls.get_cache_dir(),
+                extra_models={type(model).__name__: model},
+                start_id=start_id,
+                exclude=list(builtin),
+                only_extra=True,
+            )
+        else:
+            lib_path, ids, meta = dfungen.generate_lib(
+                cls.get_cache_dir(), start_id=start_id, exclude=list(builtin))
         key = str(lib_path)
         if key not in _GEN_LIB:
             lib = ctypes.CDLL(key)
@@ -1130,8 +1022,11 @@ class CppHybridBackend:
         fails loudly here, naming the model.
         """
         table = [str(p) for p in meta["parm_names"]]
-        own = (list(model.global_parameter_names)
-               + list(model.spatial_parameter_names))
+        try:
+            own = (list(model.global_parameter_names)
+                   + list(model.spatial_parameter_names))
+        except AttributeError:
+            own = [str(p) for p in (getattr(model, "parameter_names", None) or ())]
         if int(meta["n_parm"]) != len(table) or len(own) != len(table):
             raise ValueError(
                 f"{type(model).__name__}: its dfun declares {meta['n_parm']} "
@@ -1151,18 +1046,34 @@ class CppHybridBackend:
         The kernel a class name resolves to may have been generated from a
         *different* class that happens to share the name (a shadowing class
         with identical parameters but altered equations slips past the
-        parameter-packing check, which only sees shapes).  The fingerprint is
-        computed the same way at emission time and here
-        (``dfungen.model_dfun_signature``), so any divergence between the
-        equations a kernel was generated from and the instance being resolved
-        fails loudly, naming the model.  A kernel emitted without a
-        fingerprint (an extension that predates the feature) skips the check.
+        parameter-packing check, which only sees shapes).  Compares
+        ``dfungen.kernel_def_fingerprint(type(model))`` (invariant to runtime
+        parameters and derived matrices so non-default ``ReducedSet*``
+        instances match) against ``meta["signature"]``, falling back to
+        ``model_dfun_signature`` only if ``kernel_def_fingerprint`` is absent.
+        A kernel emitted without a fingerprint skips the check.
         """
         from . import dfungen
         expected = str(meta.get("signature") or "")
         if not expected:
             return
         name = type(model).__name__
+        kdf_fn = getattr(dfungen, "kernel_def_fingerprint", None)
+        if kdf_fn is not None:
+            try:
+                got = kdf_fn(type(model))
+            except TypeError:
+                got = kdf_fn(model)
+            if got == expected:
+                return
+            got_inst = kdf_fn(model)
+            if got_inst == expected:
+                return
+            raise ValueError(
+                f"{name}: a dfun kernel for this class name exists but was "
+                f"generated from different equations (dfun fingerprint "
+                f"{got} != {expected}); rename the class or rebuild the "
+                f"extension")
         got = dfungen.model_dfun_signature(model)
         if got == expected:
             return
@@ -1171,10 +1082,15 @@ class CppHybridBackend:
         # per-node arrays on any parameter, Model.spatial_parameter_names
         # shifts that name out of global_parameter_names without changing the
         # equations.  Verify the equations still match under the kernel's split.
-        if list(model.spatial_parameter_names):
+        try:
+            spatial_names = list(model.spatial_parameter_names)
+            global_names = list(model.global_parameter_names)
+        except AttributeError:
+            spatial_names = []
+            global_names = []
+        if spatial_names:
             table = [str(p) for p in meta.get("parm_names", ())]
-            own = (list(model.global_parameter_names)
-                   + list(model.spatial_parameter_names))
+            own = global_names + spatial_names
             if set(table) == set(own) and len(table) == len(own):
                 class _SigProxy:
                     def __init__(self, m, g_names, s_names):
@@ -1215,7 +1131,7 @@ class CppHybridBackend:
             self._check_dfun_signature(model, meta)
             return (int(meta["mid"]), len(parm), int(meta["n_cvar"]),
                     int(meta["n_svar"]), parm)
-        entry = self._ensure_generic_dfuns()
+        entry = self._ensure_generic_dfuns(model)
         ids, metadata = entry.ids, entry.metadata
         if name not in ids:
             raise NotImplementedError(
@@ -1230,7 +1146,7 @@ class CppHybridBackend:
 
     @staticmethod
     def _cfun_params(cfun, n_src_cvar: int = 1) -> np.ndarray:
-        """(n_parm,) float32 cfun parameter values, ordered like nb_hybrid."""
+        """(n_parm,) float32 cfun parameter values in hybrid_common order."""
         attrs = _CPP_CFUN_PARAM_ATTRS[type(cfun).__name__]
         params = np.zeros(max(idx for _, idx in attrs) + 1, dtype=np.float32)
         cfun_name = type(cfun).__name__
@@ -1334,19 +1250,6 @@ class CppHybridBackend:
         if token is None:
             token = object()
             self._RUN_FN_CACHE[key] = token
-            try:
-                # Do not load a second compiler backend for cache bookkeeping.
-                nbh = sys.modules.get("tvb.simulator.backend.nb_hybrid")
-                if nbh is not None:
-                    nbh._COMPILED_FN_CACHE[key] = token
-            except Exception:
-                pass
-            try:
-                d = self.get_cache_dir()
-                (d / f"nbhybrid_{key[:12]}.py").write_text(
-                    "# cpp_hybrid compiled unit cache artifact\n")
-            except Exception:
-                pass
         sim = Sim(width)
         self._build_sim(sim, analysis, network_set, width)
         cc = CompiledCppSim(self, analysis, network_set, sim, width)
@@ -1440,41 +1343,6 @@ class CppHybridBackend:
             ).copy()
             # core expects (n_svar, n_node, n_modes, W)
             sim.set_subnet_state(i, np.ascontiguousarray(x0))
-
-    def _build_stim_arrays(self, analysis, nstep, width, step_offset=0):
-        """Per-subnetwork stimulus arrays, layout (nstep, n_cvar, n_nodes, W).
-
-        Stimulus for step t (0-based within the run) is evaluated at global
-        step step_offset + t + 1, matching the nb_hybrid convention
-        (stim[t - offset - 1]).
-        Multi-dt decision 7: the pattern is evaluated on the master dt0 grid
-        (index = master step), via nb_hybrid._stim_master_grid.
-        """
-        from tvb.simulator.backend.hybrid_common import _stim_master_grid
-        stims = []
-        for sn in analysis.subnets:
-            if not sn.stimuli:
-                continue
-            nm = sn.n_modes
-            arr = np.zeros(
-                (nstep, sn.n_cvar, sn.n_nodes, nm, width), np.float32)
-            for stim in (_stim_master_grid(
-                    s, analysis.dt, step_offset + int(nstep))
-                    for s in sn.stimuli):
-                target_slots = np.asarray(stim.target_cvar).astype(np.intp)
-                for step_idx in range(step_offset + 1,
-                                      step_offset + int(nstep) + 1):
-                    sc = np.asarray(stim.get_coupling(step_idx), dtype=np.float32)
-                    if sc.ndim == 2:
-                        sc = sc[:, :, np.newaxis]
-                    sc = np.broadcast_to(
-                        sc, (target_slots.size, sn.n_nodes, nm))
-                    for li, slot in enumerate(target_slots):
-                        arr[step_idx - step_offset - 1, slot, :, :, 0] += sc[li]
-            if width > 1:
-                arr = np.repeat(arr, width, axis=4)
-            stims.append(np.ascontiguousarray(arr))
-        return stims
 
     def _validate_monitors(self, monitors, chunk_size):
         from tvb.simulator.monitors import Raw, SubSample, AfferentCoupling
@@ -1626,14 +1494,32 @@ class CppHybridBackend:
             sp_arr = np.asarray(sp_raw, dtype=np.float64)
             if sp_arr.ndim == 1:
                 sp_arr = sp_arr[:, np.newaxis]
+            n_nodes = int(sn_info.n_nodes)
+            node_idx = sn_info.node_indices
+            if sp_arr.shape[0] == n_nodes:
+                pass
+            elif (
+                node_idx is not None
+                and sp_arr.shape[0] > n_nodes
+                and node_idx.size == n_nodes
+                and int(np.min(node_idx)) >= 0
+                and int(np.max(node_idx)) < sp_arr.shape[0]
+            ):
+                sp_arr = sp_arr[node_idx]
+            else:
+                raise ValueError(
+                    f"Stimulus spatial size {sp_arr.shape[0]} != n_nodes ({n_nodes}) "
+                    f"for subnetwork '{sn_info.name}'; set matching node_indices to "
+                    "slice a full-connectome stimulus."
+                )
             if getattr(s, "weights", None) is not None:
                 sp_arr = s.weights @ sp_arr
-            if sp_arr.shape[0] > sn_info.n_nodes:
-                sp_arr = sp_arr[:sn_info.n_nodes]
             sp_vec = np.ascontiguousarray(sp_arr, dtype=np.float32).ravel()
-            if sp_vec.size != sn_info.n_nodes:
-                legacy.append(s)
-                continue
+            if sp_vec.size != n_nodes:
+                raise ValueError(
+                    f"Stimulus spatial size {sp_vec.size} != n_nodes ({n_nodes}) "
+                    f"for subnetwork '{sn_info.name}'."
+                )
 
             temp = getattr(pat, "temporal", None)
             if temp is None:
@@ -2012,6 +1898,576 @@ class CppHybridBackend:
 
         return results, kernel_streams, subnet_streams, projection_sidecars
 
+    _V2_DERIVED_MODELS = frozenset({
+        "ReducedSetFitzHughNagumo",
+        "ReducedSetHindmarshRose",
+    })
+    _DEFAULT_REDUCED_SET_CACHE = {}  # base_name -> (packed_derived_f32, {trait: f64_arr})
+    _REDUCED_SET_DERIVED_TRAITS = {
+        "ReducedSetFitzHughNagumo": ("mu", "sigma", "a"),
+        "ReducedSetHindmarshRose": ("a", "b", "c", "d", "r", "s", "xo", "mu", "sigma"),
+    }
+    _STRUCTURAL_MODEL_SWEEP_PARAMS = {
+        "Hopfield": frozenset({"dynamic"}),
+        "ReducedSetFitzHughNagumo": frozenset({"number_of_modes", "nu", "nv"}),
+        "ReducedSetHindmarshRose": frozenset({"number_of_modes", "nu", "nv"}),
+    }
+
+    @classmethod
+    def _default_reduced_set_reference(cls, base_name: str):
+        cached = cls._DEFAULT_REDUCED_SET_CACHE.get(base_name)
+        if cached is not None:
+            return cached
+        from tvb.simulator.models import stefanescu_jirsa as _sj
+        from . import dfungen as _dfungen
+        model_cls = getattr(_sj, base_name)
+        inst = model_cls()
+        inst.configure()
+        packed = np.ascontiguousarray(
+            _dfungen.pack_derived_data(inst), dtype=np.float32
+        )
+        traits = {
+            tname: np.asarray(getattr(inst, tname), dtype=np.float64).ravel().copy()
+            for tname in cls._REDUCED_SET_DERIVED_TRAITS.get(base_name, ())
+        }
+        entry = (packed, traits)
+        cls._DEFAULT_REDUCED_SET_CACHE[base_name] = entry
+        return entry
+
+    @classmethod
+    def _has_v2_only_model_or_topology(
+        cls,
+        network_set,
+        *,
+        allow_default_reduced_set: bool = False,
+    ):
+        """Return ``(True, reason)`` if *network_set* requires the v2 IR engine.
+
+        Flags:
+        - any cortical surface subnetwork (``surface``, ``local_connectivity``,
+          or ``surface_region_mapping``),
+        - any ``ReducedSet*`` model (when ``allow_default_reduced_set=False``),
+          or any non-default / ``number_of_modes != 3`` ``ReducedSet*`` model
+          (when ``allow_default_reduced_set=True`` for legacy v1 refusal),
+        - any combined-mode model whose derived data or mode count v1 ``Sim``
+          cannot execute accurately.
+        """
+        for sn in (getattr(network_set, "subnets", None) or ()):
+            sn_name = str(getattr(sn, "name", ""))
+            if (
+                getattr(sn, "surface", None) is not None
+                or getattr(sn, "local_connectivity", None) is not None
+                or getattr(sn, "surface_region_mapping", None) is not None
+            ):
+                return (
+                    True,
+                    f"Subnetwork '{sn_name}' uses a cortical surface topology "
+                    "(surface/local_connectivity/surface_region_mapping), which "
+                    "requires the v2 IR engine (run_network / run_ir / sweep / sweep_ir).",
+                )
+            model = getattr(sn, "model", None)
+            if model is None:
+                continue
+            mro_names = {c.__name__ for c in type(model).__mro__}
+            reduced_hits = mro_names & cls._V2_DERIVED_MODELS
+            if reduced_hits:
+                if not allow_default_reduced_set:
+                    return (
+                        True,
+                        f"Subnetwork '{sn_name}' uses {type(model).__name__}, which "
+                        "requires the v2 IR engine for runtime derived_data and "
+                        "dynamic number_of_modes.",
+                    )
+                n_modes = int(getattr(model, "number_of_modes", 1))
+                if n_modes != 3:
+                    return (
+                        True,
+                        f"Subnetwork '{sn_name}' uses {type(model).__name__} with "
+                        f"number_of_modes={n_modes} != 3; v1 Sim only supports baked "
+                        "3-mode defaults. Use run_network(..., return_snapshot=False), "
+                        "run_ir(), sweep(), or sweep_ir().",
+                    )
+                from . import dfungen as _dfungen
+                base_name = next(iter(reduced_hits))
+                default_arr, default_traits = cls._default_reduced_set_reference(base_name)
+                cur_arr = np.ascontiguousarray(
+                    _dfungen.pack_derived_data(model), dtype=np.float32
+                )
+                traits_match = True
+                for tname, def_val in default_traits.items():
+                    cur_val = np.asarray(getattr(model, tname), dtype=np.float64).ravel()
+                    if cur_val.shape != def_val.shape or not np.allclose(
+                        cur_val, def_val, rtol=1e-6, atol=1e-7
+                    ):
+                        traits_match = False
+                        break
+                if (
+                    not traits_match
+                    or cur_arr.size != default_arr.size
+                    or not np.allclose(cur_arr, default_arr, rtol=1e-6, atol=1e-7)
+                ):
+                    return (
+                        True,
+                        f"Subnetwork '{sn_name}' uses {type(model).__name__} with "
+                        "non-default derived parameters or matrices; v1 Sim uses baked "
+                        "default literals and would produce wrong trajectories. Use "
+                        "run_network(..., return_snapshot=False), run_ir(), sweep(), "
+                        "or sweep_ir().",
+                    )
+            elif getattr(model, "dfun_mode", None) == "combined":
+                n_modes = int(getattr(model, "number_of_modes", 1))
+                if not allow_default_reduced_set or n_modes != 3:
+                    return (
+                        True,
+                        f"Subnetwork '{sn_name}' uses combined-mode model "
+                        f"{type(model).__name__} (number_of_modes={n_modes}), which "
+                        "requires the v2 IR engine.",
+                    )
+        return False, ""
+
+    @classmethod
+    def _collect_projection_aliases(cls, network_set) -> set:
+        proj_aliases = set()
+        for p in (getattr(network_set, "projections", None) or ()):
+            src_name = str(getattr(getattr(p, "source", None), "name", ""))
+            tgt_name = str(getattr(getattr(p, "target", None), "name", ""))
+            if src_name or tgt_name:
+                proj_aliases.add(f"{src_name}_to_{tgt_name}")
+            raw_name = getattr(p, "name", None)
+            if raw_name:
+                proj_aliases.add(str(raw_name))
+        for sn in (getattr(network_set, "subnets", None) or ()):
+            sn_name = str(getattr(sn, "name", ""))
+            sn_projs = list(getattr(sn, "projections", None) or ())
+            for p in sn_projs:
+                raw_name = getattr(p, "name", None)
+                rname = str(raw_name or "intra")
+                proj_aliases.add(f"{sn_name}.{rname}")
+                if rname == "intra" or len(sn_projs) == 1:
+                    proj_aliases.add(f"{sn_name}.intra")
+                if raw_name and str(raw_name) != "intra":
+                    proj_aliases.add(str(raw_name))
+        return proj_aliases
+
+    @classmethod
+    def _check_structural_model_param(cls, model, raw_param: str, display_key: str) -> None:
+        if model is None:
+            return
+        param_base = str(raw_param).split("[", 1)[0]
+        model_name = type(model).__name__
+        for base in type(model).__mro__:
+            if param_base in cls._STRUCTURAL_MODEL_SWEEP_PARAMS.get(base.__name__, ()):
+                raise ValueError(
+                    f"Sweep parameter '{display_key}' ({model_name}.{param_base}) is "
+                    "structural and cannot be swept in-place."
+                )
+        ir_mod = getattr(_cpp_hybrid, "ir", None)
+        if ir_mod is None:
+            return
+        find_fn = getattr(ir_mod, "find_model_by_name", None)
+        classify_fn = getattr(ir_mod, "classify_sweep_param", None)
+        structural_cls = getattr(
+            getattr(ir_mod, "SweepParamClass", None), "Structural", None
+        )
+        if find_fn is None or classify_fn is None or structural_cls is None:
+            return
+        try:
+            if find_fn(model_name) is None:
+                return
+            if hasattr(model, param_base) and classify_fn(model_name, param_base) == structural_cls:
+                raise ValueError(
+                    f"Sweep parameter '{display_key}' ({model_name}.{param_base}) is "
+                    "structural and cannot be swept in-place."
+                )
+        except ValueError:
+            raise
+        except Exception:
+            pass
+
+    @classmethod
+    def _validate_no_structural_sweep_params(cls, network_set, param_grid) -> None:
+        """Raise ValueError upfront if any sweep key classifies as Structural."""
+        from collections.abc import Mapping
+
+        if not param_grid or not isinstance(param_grid, Mapping):
+            return
+        subnets = list(getattr(network_set, "subnets", None) or ())
+        subnet_by_name = {str(getattr(sn, "name", "")): sn for sn in subnets}
+        proj_aliases = cls._collect_projection_aliases(network_set)
+        for raw_key in param_grid.keys():
+            key = str(raw_key)
+            if "." not in key:
+                continue
+            parts = key.split(".")
+            if (
+                len(parts) in (3, 4)
+                and parts[0] in subnet_by_name
+                and parts[1] == "stim"
+                and parts[-1] == "scale"
+            ):
+                continue
+            proj_key, _attr = key.rsplit(".", 1)
+            if proj_key in proj_aliases or any(
+                a.endswith("." + proj_key) for a in proj_aliases
+            ):
+                continue
+            sname, raw_param = key.split(".", 1)
+            if sname in subnet_by_name and "." not in raw_param:
+                cls._check_structural_model_param(
+                    getattr(subnet_by_name[sname], "model", None), raw_param, key
+                )
+
+    @classmethod
+    def _validate_no_structural_sweep_descriptor(
+        cls,
+        network_set,
+        sweep_descriptor,
+        *,
+        reject_derived_recompute: bool = False,
+    ) -> None:
+        """Raise ValueError upfront if any legacy sweep_descriptor entry is unsupported."""
+        if not sweep_descriptor:
+            return
+        subnet_by_name = {
+            str(getattr(sn, "name", "")): sn
+            for sn in (getattr(network_set, "subnets", None) or ())
+        }
+        ir_mod = getattr(_cpp_hybrid, "ir", None)
+        classify_fn = getattr(ir_mod, "classify_sweep_param", None)
+        derived_cls = getattr(
+            getattr(ir_mod, "SweepParamClass", None), "DerivedRecompute", None
+        )
+        for desc in sweep_descriptor:
+            if not isinstance(desc, dict) or desc.get("type") != "model":
+                continue
+            sname = str(desc.get("subnet", ""))
+            raw_param = str(desc.get("param", ""))
+            if sname in subnet_by_name:
+                model = getattr(subnet_by_name[sname], "model", None)
+                cls._check_structural_model_param(
+                    model, raw_param, f"{sname}.{raw_param}"
+                )
+                if (
+                    reject_derived_recompute
+                    and model is not None
+                    and classify_fn is not None
+                    and derived_cls is not None
+                ):
+                    param_base = raw_param.split("[", 1)[0]
+                    model_name = type(model).__name__
+                    try:
+                        if classify_fn(model_name, param_base) == derived_cls:
+                            raise ValueError(
+                                f"Sweep parameter '{sname}.{raw_param}' "
+                                f"({model_name}.{param_base}) requires derived-data "
+                                "recomputation and cannot be swept via legacy "
+                                "run_sweep(); use sweep() or sweep_ir()."
+                            )
+                    except ValueError:
+                        raise
+                    except Exception:
+                        pass
+
+    @staticmethod
+    def _needs_v2_ir(
+        nets,
+        param_grid=None,
+        monitors=None,
+        retain_traces: bool = True,
+    ) -> bool:
+        """Return True when a hybrid run or sweep requires the v2 IR engine.
+
+        Triggers if ANY of:
+        (a) any subnetwork carries cortical surface topology (``surface``,
+            ``local_connectivity``, or ``surface_region_mapping``),
+        (b) any subnetwork uses ``ReducedSetFitzHughNagumo`` or
+            ``ReducedSetHindmarshRose`` (needs runtime ``derived_data`` and
+            derived-recompute sweep overrides) or a combined-mode model,
+        (c) ``param_grid`` sweeps a projection scale (``{proj}.scale``),
+            stimulus scale (``{subnet}.stim.{idx}.scale`` /
+            ``{subnet}.stim.scale``), per-node parameter (``{subnet}.{p}[i]``),
+            or ``DerivedRecompute`` parameter, or
+        (d) ``retain_traces`` is ``False`` with non-``tavg`` monitors
+            (``bold``, ``raw``, ``subsample``), or ``BoldRegionROI`` is used.
+        """
+        from collections.abc import Mapping
+
+        v2_only, _ = CppHybridBackend._has_v2_only_model_or_topology(
+            nets, allow_default_reduced_set=False
+        )
+        if v2_only:
+            return True
+
+        subnets = list(getattr(nets, "subnets", None) or ())
+        subnet_by_name = {str(getattr(sn, "name", "")): sn for sn in subnets}
+
+        if monitors is not None:
+            if isinstance(monitors, str):
+                if not retain_traces and monitors in ("bold", "raw", "subsample"):
+                    return True
+            else:
+                from tvb.simulator.monitors import (
+                    AfferentCoupling,
+                    Bold,
+                    BoldRegionROI,
+                    Raw,
+                    SubSample,
+                )
+                for m in monitors:
+                    if isinstance(m, BoldRegionROI):
+                        return True
+                    if not retain_traces:
+                        if isinstance(m, str) and m in ("bold", "raw", "subsample"):
+                            return True
+                        if isinstance(m, (Bold, SubSample)) or (
+                            isinstance(m, Raw) and not isinstance(m, AfferentCoupling)
+                        ):
+                            return True
+
+        if param_grid and isinstance(param_grid, Mapping):
+            proj_aliases = CppHybridBackend._collect_projection_aliases(nets)
+
+            ir_mod = getattr(_cpp_hybrid, "ir", None)
+            classify_fn = getattr(ir_mod, "classify_sweep_param", None)
+            derived_cls = getattr(
+                getattr(ir_mod, "SweepParamClass", None), "DerivedRecompute", None
+            )
+
+            for raw_key in param_grid.keys():
+                key = str(raw_key)
+                parts = key.split(".")
+                if (
+                    len(parts) in (3, 4)
+                    and parts[0] in subnet_by_name
+                    and parts[1] == "stim"
+                    and parts[-1] == "scale"
+                ):
+                    return True
+                if "." in key:
+                    proj_key, attr = key.rsplit(".", 1)
+                    if attr == "scale" and (
+                        proj_key in proj_aliases
+                        or any(a.endswith("." + proj_key) for a in proj_aliases)
+                    ):
+                        return True
+                    sname, raw_param = key.split(".", 1)
+                    if sname in subnet_by_name and "." not in raw_param:
+                        if raw_param.endswith("]") and "[" in raw_param:
+                            return True
+                        if classify_fn is not None and derived_cls is not None:
+                            sn_model = getattr(subnet_by_name[sname], "model", None)
+                            if sn_model is not None:
+                                param_base = raw_param.split("[", 1)[0]
+                                try:
+                                    if (
+                                        classify_fn(type(sn_model).__name__, param_base)
+                                        == derived_cls
+                                    ):
+                                        return True
+                                except Exception:
+                                    pass
+
+        return False
+
+    def _run_network_v2(
+        self,
+        network_set: NetworkSet,
+        nstep: int,
+        chunk_size: int = None,
+        initial_states: Optional[list] = None,
+        monitors: Optional[list] = None,
+        rng_mode: str = "numpy",
+        subnet_monitors: Optional[dict] = None,
+    ):
+        """Execute ``run_network`` via v2 IR while matching v1 return contracts."""
+        from . import ir_adapters as _ir_adapters
+        from tvb.simulator.backend.hybrid_common import _validate_multi_dt
+        from tvb.simulator.monitors import (
+            AfferentCoupling,
+            AfferentCouplingTemporalAverage,
+            Bold,
+            BoldRegionROI,
+            GlobalAverage,
+            Raw,
+            SpatialAverage,
+            SubSample,
+            TemporalAverage,
+        )
+
+        if rng_mode not in ("numpy", "philox"):
+            raise ValueError(
+                f"Unsupported rng_mode {rng_mode!r}; expected 'numpy' or 'philox'."
+            )
+        self._validate_monitors(monitors, chunk_size)
+
+        ir = _cpp_hybrid.ir
+        dt0 = _validate_multi_dt(network_set)
+        subnets = list(network_set.subnets)
+        n_sn = len(subnets)
+        profile = ir.ScientificProfile.HybridLegacy
+        same_dt = len({float(sn.scheme.dt) for sn in subnets}) <= 1
+
+        sn_mon_dict = None
+        if subnet_monitors is not None:
+            if isinstance(subnet_monitors, dict):
+                sn_mon_dict = {
+                    str(k): list(v or ()) for k, v in subnet_monitors.items()
+                }
+            else:
+                sn_mon_dict = {
+                    sn.name: list(ml or ())
+                    for sn, ml in zip(subnets, subnet_monitors)
+                    if ml
+                }
+
+        spec_list = []
+        mon_groups = []
+        want_master_zoh = False
+        if monitors is None:
+            want_master_zoh = True
+            for si in range(n_sn):
+                ms_raw = ir.MonitorSpec()
+                ms_raw.kind = ir.MonitorKind.Raw
+                ms_raw.scope = ir.MonitorScope.Local
+                ms_raw.subnet_idx = si
+                ms_raw.sample_mode = ir.SampleMode.Point
+                ms_raw.mode_reduction = ir.ModeReduction.Sum
+                ms_raw.hybrid_legacy_timestamps = True
+
+                ms_coup = ir.MonitorSpec()
+                ms_coup.kind = ir.MonitorKind.AfferentCoupling
+                ms_coup.scope = ir.MonitorScope.Local
+                ms_coup.subnet_idx = si
+                ms_coup.sample_mode = ir.SampleMode.Point
+                ms_coup.mode_reduction = ir.ModeReduction.Sum
+                ms_coup.post_step = False
+                ms_coup.hybrid_legacy_timestamps = True
+
+                spec_list.extend([ms_raw, ms_coup])
+        else:
+            same_voi = len({len(sn.model.variables_of_interest) for sn in subnets}) <= 1
+            can_merge = (
+                n_sn > 1
+                and same_voi
+                and same_dt
+                and all(getattr(sn, "node_indices", None) is not None for sn in subnets)
+            )
+            default_sn = subnets[0] if n_sn == 1 else None
+            if (
+                not same_dt
+                and monitors
+                and all(
+                    isinstance(m, Raw) and not isinstance(m, AfferentCouplingTemporalAverage)
+                    for m in monitors
+                )
+            ):
+                want_master_zoh = True
+            for mon in monitors:
+                if isinstance(mon, ir.MonitorSpec):
+                    spec_list.append(mon)
+                    mon_groups.append(1)
+                    continue
+                is_afferent = isinstance(
+                    mon, (AfferentCoupling, AfferentCouplingTemporalAverage)
+                )
+                is_persubnet_mon = (
+                    is_afferent
+                    or (
+                        isinstance(mon, (Raw, SubSample, TemporalAverage, Bold))
+                        and not isinstance(mon, BoldRegionROI)
+                    )
+                )
+                is_unmerged_agg = (
+                    isinstance(mon, GlobalAverage) and not can_merge
+                ) or (
+                    isinstance(mon, SpatialAverage) and not can_merge and not same_voi
+                )
+                split_local = n_sn > 1 and (is_persubnet_mon or is_unmerged_agg)
+                if split_local:
+                    for si, sn_obj in enumerate(subnets):
+                        spec_list.append(
+                            _ir_adapters._lower_monitor(
+                                mon,
+                                profile=profile,
+                                scope=ir.MonitorScope.Local,
+                                subnet_idx=si,
+                                mode_reduction=ir.ModeReduction.Sum,
+                                dt_fallback=float(sn_obj.scheme.dt),
+                                rng_mode=rng_mode,
+                                subnet_hint=sn_obj,
+                            )
+                        )
+                    mon_groups.append(n_sn)
+                else:
+                    spec_list.append(
+                        _ir_adapters._lower_monitor(
+                            mon,
+                            profile=profile,
+                            scope=ir.MonitorScope.Global,
+                            subnet_idx=0,
+                            mode_reduction=ir.ModeReduction.Sum,
+                            dt_fallback=dt0,
+                            rng_mode=rng_mode,
+                            subnet_hint=default_sn,
+                        )
+                    )
+                    mon_groups.append(1)
+
+        flat_outs = _ir_adapters.run_hybrid_slice(
+            network_set,
+            int(nstep),
+            initial_states=initial_states,
+            monitors=spec_list,
+            profile=profile,
+            rng_mode=rng_mode,
+            subnet_monitors=sn_mon_dict,
+            master_grid_zoh=want_master_zoh,
+        )
+
+        pos = 0
+        if monitors is None:
+            raw_outputs = []
+            for _ in range(n_sn):
+                t_y, y = flat_outs[pos]
+                _, c = flat_outs[pos + 1]
+                pos += 2
+                raw_outputs.append((
+                    np.asarray(t_y, dtype=np.float64),
+                    np.asarray(y, dtype=np.float32),
+                    np.asarray(c, dtype=np.float32),
+                ))
+            cs = int(chunk_size) if chunk_size is not None else 1
+            if cs > 1 and int(nstep) > 0:
+                raw_outputs = _aggregate_raw_outputs(raw_outputs, cs)
+            outputs = raw_outputs
+        else:
+            outputs = []
+            for cnt in mon_groups:
+                group = []
+                for _ in range(cnt):
+                    t_m, y_m = flat_outs[pos]
+                    pos += 1
+                    group.append((
+                        np.asarray(t_m, dtype=np.float64),
+                        np.asarray(y_m, dtype=np.float32),
+                    ))
+                outputs.append(group)
+
+        if subnet_monitors is not None:
+            subnet_results = {}
+            for sname, mlist in sn_mon_dict.items():
+                sn_list = []
+                for _ in mlist:
+                    t_s, y_s = flat_outs[pos]
+                    pos += 1
+                    sn_list.append((
+                        np.asarray(t_s, dtype=np.float64),
+                        np.asarray(y_s, dtype=np.float32),
+                    ))
+                subnet_results[sname] = sn_list
+            return outputs, subnet_results
+        return outputs
+
     def run_network(
         self,
         network_set: NetworkSet,
@@ -2027,18 +2483,72 @@ class CppHybridBackend:
     ):
         """Run a hybrid simulation with the C++ backend.
 
-        Equivalent to ``self.compile(network_set).run(nstep, ...)``.
+        Equivalent to ``self.compile(network_set).run(nstep, ...)`` (routing
+        through the v2 IR engine when required by surface ``local_connectivity``,
+        ``ReducedSet*`` models, or v2-only monitors).
         """
         if monitors is not None and any(isinstance(m, BalloonWindkessel) for m in monitors):
             # Reject unsupported topology before compiling a model that might
             # itself be unsupported. Compiled runs also check native geometry.
             if any(sn.model.number_of_modes != 1 for sn in network_set.subnets):
                 raise NotImplementedError("BalloonWindkessel requires one source mode")
+        if not kwargs.get("return_snapshot") and self._needs_v2_ir(
+            network_set, monitors=monitors
+        ):
+            return self._run_network_v2(
+                network_set,
+                nstep=nstep,
+                chunk_size=chunk_size,
+                initial_states=initial_states,
+                monitors=monitors,
+                rng_mode=rng_mode,
+                subnet_monitors=subnet_monitors,
+            )
         cn = self.compile(network_set, print_source=print_source)
         return cn.run(
             nstep, chunk_size, initial_states, monitors,
             rng_mode=rng_mode, subnet_monitors=subnet_monitors, **kwargs,
         )
+
+    def run_ir(
+        self,
+        network_set,
+        nstep: int,
+        *,
+        monitors: Optional[list] = None,
+        initial_states: Optional[list] = None,
+        rng_mode: str = "numpy",
+        coupling_schedule=None,
+        profile=None,
+        subnet_monitors: Optional[dict] = None,
+    ):
+        """Execute *network_set* via the Layer 1-3 typed IR runner."""
+        from . import ir_adapters as _ir_adapters
+
+        ir_kwargs = {
+            "initial_states": initial_states,
+            "monitors": monitors,
+            "rng_mode": rng_mode,
+        }
+        if coupling_schedule is not None:
+            ir_kwargs["coupling_schedule"] = coupling_schedule
+        if profile is not None:
+            ir_kwargs["profile"] = profile
+        if subnet_monitors is not None:
+            ir_kwargs["subnet_monitors"] = subnet_monitors
+        return _ir_adapters.run_hybrid_slice(network_set, int(nstep), **ir_kwargs)
+
+    def sweep_ir(
+        self,
+        network_set,
+        nstep: int,
+        param_grid,
+        **kwargs,
+    ):
+        """Execute a parameter sweep on *network_set* via the Layer 4 IR sweep runner."""
+        from . import ir_adapters as _ir_adapters
+
+        return _ir_adapters.run_ir_sweep(network_set, int(nstep), param_grid, **kwargs)
 
     # ------------------------------------------------------------------
     # sweeps: multithreaded SIMD batches (lanes = sweep members)
@@ -2046,10 +2556,11 @@ class CppHybridBackend:
 
     @staticmethod
     def _resolve_sweep(network_set, params):
-        """Resolve a named-parameter dict like nb_hybrid._resolve_named_params.
+        """Resolve a named-parameter dict via hybrid_common._resolve_named_params.
 
         Returns (targets, sweep_values) where targets is a list of
-        ('cfun', projection_name, param_idx) or ('model', subnet_name, parm).
+        ('cfun', projection_name, param_idx), ('proj_scale', projection_name, 0),
+        ('stim_scale', subnet_name, stim_idx), or ('model', subnet_name, parm).
         """
         descriptor, sweep_values = _resolve_named_params(
             network_set, params
@@ -2059,6 +2570,11 @@ class CppHybridBackend:
             if desc["type"] == "cfun":
                 targets.append(("cfun", desc["projection"],
                                 int(desc["param_idx"])))
+            elif desc["type"] == "proj_scale":
+                targets.append(("proj_scale", desc["projection"], 0))
+            elif desc["type"] == "stim_scale":
+                targets.append(("stim_scale", desc["subnet"],
+                                int(desc["stim_idx"])))
             else:
                 targets.append(("model", desc["subnet"], desc["param"]))
         return targets, sweep_values
@@ -2119,6 +2635,240 @@ class CppHybridBackend:
         "burstiness", "moments", "skewness", "kurtosis", "centroid",
     })
 
+    def _sweep_v2(
+        self,
+        network_set,
+        params,
+        nstep: int,
+        *,
+        n_workers: Optional[int],
+        monitor: str,
+        monitor_period: int,
+        bold_period: Optional[float],
+        chunk_size: Optional[int],
+        initial_states: Optional[list],
+        node_indices: Optional[dict],
+        width: int,
+        progress: bool,
+        features: Optional[list],
+        noise_seeds: Optional[np.ndarray],
+        shared_noise: bool,
+        rng_mode: Optional[str],
+        seed: Optional[int],
+        bw: Optional[dict],
+        retain_traces: bool,
+    ) -> "SweepResult":
+        """Execute ``sweep(...)`` via Layer 4 ``ir_adapters.run_ir_sweep_result``."""
+        from . import ir_adapters as _ir_adapters
+        from tvb.simulator.backend.hybrid_common import _validate_multi_dt
+        from tvb.simulator.monitors import (
+            Bold,
+            Raw,
+            SubSample,
+            TemporalAverage,
+        )
+
+        ir = _cpp_hybrid.ir
+        dt0 = _validate_multi_dt(network_set)
+        subnets = list(network_set.subnets)
+        cs = int(chunk_size) if chunk_size is not None else 1
+        eff_bold_period = float(bold_period) if bold_period is not None else 2000.0
+        eff_retain_traces = bool(retain_traces) and monitor not in ("none", "features")
+
+        str_feats = []
+        call_feats = []
+        if features is not None:
+            for f in features:
+                if isinstance(f, str):
+                    str_feats.append(f)
+                elif callable(f):
+                    call_feats.append(f)
+                else:
+                    raise TypeError(
+                        f"Unsupported sweep feature {f!r}; expected a feature name "
+                        "string or callable."
+                    )
+        if call_feats and not eff_retain_traces:
+            raise ValueError(
+                "Callable feature extractors require retain_traces=True with a "
+                "trace monitor (e.g. monitor='tavg', 'raw', 'subsample', or 'bold'); "
+                "cannot evaluate callables when traces are not retained."
+            )
+
+        ir_monitors = []
+        ir_subnet_monitors = {}
+
+        if monitor == "tavg":
+            for sn in subnets:
+                ir_subnet_monitors[sn.name] = [
+                    TemporalAverage(period=max(float(sn.scheme.dt), float(dt0) * cs))
+                ]
+        elif monitor == "raw":
+            for sn in subnets:
+                ir_subnet_monitors[sn.name] = [Raw()]
+        elif monitor == "subsample":
+            for sn in subnets:
+                ir_subnet_monitors[sn.name] = [
+                    SubSample(
+                        period=max(float(sn.scheme.dt), float(dt0) * int(monitor_period))
+                    )
+                ]
+        elif monitor == "bold":
+            for sn in subnets:
+                ir_subnet_monitors[sn.name] = [Bold(period=eff_bold_period)]
+        elif monitor == "features" or (monitor == "none" and str_feats):
+            for sn in subnets:
+                ir_subnet_monitors[sn.name] = [
+                    TemporalAverage(period=max(float(sn.scheme.dt), float(dt0) * cs))
+                ]
+
+        if bold_period is not None and monitor not in ("bold", "none", "features"):
+            for sn in subnets:
+                ir_subnet_monitors.setdefault(sn.name, []).append(
+                    Bold(period=eff_bold_period)
+                )
+
+        if bw is not None:
+            global_bw = bw.get("global")
+            if global_bw is not None:
+                ir_monitors.append(global_bw)
+            for sname, bw_mon in (bw.get("local") or {}).items():
+                ir_subnet_monitors.setdefault(sname, []).append(bw_mon)
+
+        # Track the primary monitor index for each subnet so multi-subnet
+        # sweeps compute online_features for every subnet, not just subnet 0.
+        primary_mon_indices = []
+        mon_cursor = len(ir_monitors)
+        for sn in subnets:
+            sn_mons = ir_subnet_monitors.get(sn.name)
+            if sn_mons:
+                primary_mon_indices.append(mon_cursor)
+                mon_cursor += len(sn_mons)
+
+        if not ir_monitors and not ir_subnet_monitors:
+            # Explicit empty monitor list so lower_hybrid_network does not add default Raw.
+            pass_monitors = []
+            pass_subnet_monitors = None
+        else:
+            pass_monitors = ir_monitors if ir_monitors else None
+            pass_subnet_monitors = ir_subnet_monitors if ir_subnet_monitors else None
+
+        # Per-row seeds take precedence over seed/shared_noise (matching v1).
+        eff_row_seeds = None
+        if noise_seeds is not None:
+            eff_row_seeds = np.array(
+                [int(s) & 0xFFFFFFFFFFFFFFFF for s in np.asarray(noise_seeds).ravel()],
+                dtype=np.uint64,
+            )
+
+        if seed is not None:
+            eff_seed = int(seed)
+        elif eff_row_seeds is not None and eff_row_seeds.size > 0:
+            eff_seed = int(eff_row_seeds[0])
+        else:
+            eff_seed = 42
+            for sn in subnets:
+                if isinstance(sn.scheme, (HeunStochastic, EulerStochastic)):
+                    sn_seed = getattr(sn.scheme.noise, "noise_seed", None)
+                    if sn_seed is not None:
+                        eff_seed = int(sn_seed)
+                        break
+
+        eff_shared_noise = False if eff_row_seeds is not None else bool(shared_noise)
+        eff_rng_mode = rng_mode if rng_mode is not None else "philox"
+        if sys.platform == "emscripten":
+            eff_threads = 1
+        elif n_workers is not None:
+            eff_threads = max(1, int(n_workers))
+        else:
+            eff_threads = 0
+
+        if monitor == "bold":
+            dt_samp = eff_bold_period
+        elif monitor == "subsample":
+            dt_samp = dt0 * int(monitor_period)
+        elif monitor == "raw":
+            dt_samp = dt0
+        else:
+            dt_samp = dt0 * cs
+        feat_params = (
+            {"fs": (1.0 / dt_samp) if dt_samp > 0.0 else 1.0}
+            if str_feats else None
+        )
+        want_ctavg = bool(eff_retain_traces) and monitor in ("tavg", "raw", "subsample")
+
+        res = _ir_adapters.run_ir_sweep_result(
+            network_set,
+            int(nstep),
+            params,
+            monitors=pass_monitors,
+            subnet_monitors=pass_subnet_monitors,
+            initial_states=initial_states,
+            width=int(width),
+            n_threads=eff_threads,
+            retain_traces=eff_retain_traces,
+            features=(str_feats if str_feats else None),
+            feature_params=feat_params,
+            feature_monitor_indices=(
+                None
+                if want_ctavg
+                else (primary_mon_indices if (str_feats and primary_mon_indices) else None)
+            ),
+            shared_noise=eff_shared_noise,
+            seed=eff_seed,
+            row_seeds=eff_row_seeds,
+            rng_mode=eff_rng_mode,
+            profile=ir.ScientificProfile.HybridLegacy,
+            progress=bool(progress),
+            want_ctavg=want_ctavg,
+            master_grid_zoh=True,
+            node_indices=node_indices,
+        )
+
+        if call_feats:
+            from . import features as _feat_mod
+            trace_map = (
+                res.bold
+                if (monitor == "bold" and res.bold)
+                else (
+                    res.raw
+                    if (monitor in ("raw", "subsample") and res.raw)
+                    else res.tavg
+                )
+            )
+            if trace_map:
+                if res.online_features is None:
+                    res.online_features = {}
+                fs_val = (1.0 / dt_samp) if dt_samp > 0.0 else 1.0
+                for sn in subnets:
+                    if sn.name not in trace_map:
+                        continue
+                    arr = np.asarray(trace_map[sn.name])
+                    if arr.ndim == 5:
+                        arr_4d = arr[..., 0]
+                    elif arr.ndim == 4:
+                        arr_4d = arr
+                    else:
+                        continue
+                    n_sw, _n_t, n_voi, n_space = arr_4d.shape
+                    if n_sw == 0 or n_voi == 0:
+                        continue
+                    sn_feats = res.online_features.setdefault(sn.name, {})
+                    for fn in call_feats:
+                        sample0 = np.asarray(
+                            _feat_mod.compute_feature(arr_4d[0, :, 0, :], fn, fs=fs_val),
+                            dtype=np.float64,
+                        )
+                        buf = np.empty((n_sw, n_voi) + sample0.shape, dtype=np.float64)
+                        for si in range(n_sw):
+                            for vi in range(n_voi):
+                                buf[si, vi] = _feat_mod.compute_feature(
+                                    arr_4d[si, :, vi, :], fn, fs=fs_val
+                                )
+                        sn_feats[fn] = buf
+
+        return res
+
     def sweep(
         self,
         network_set,
@@ -2138,7 +2888,10 @@ class CppHybridBackend:
         features: Optional[list] = None,
         noise_seeds: Optional[np.ndarray] = None,
         shared_noise: bool = False,
+        rng_mode: Optional[str] = None,
+        seed: Optional[int] = None,
         bw: Optional[dict] = None,
+        retain_traces: bool = True,
     ) -> "SweepResult":
         """Run a parameter sweep as multithreaded SIMD batches.
 
@@ -2147,7 +2900,11 @@ class CppHybridBackend:
         the GIL).  Supports deterministic and stochastic sweeps (via C++
         Philox4x32-10), separable stimuli, ``monitor`` in
         ``('tavg', 'raw', 'subsample', 'bold', 'none', 'features')``,
-        ``bold_period``, ``chunk_size``, and optional Tier-1 ``features``.
+        ``bold_period``, ``chunk_size``, ``retain_traces``, and optional
+        streaming ``features``.  Automatically routes through the v2 IR sweep
+        engine for cortical surface ``local_connectivity``, ``ReducedSet*``
+        derived-parameter sweeps, ``{proj}.scale`` / ``{subnet}.stim.{idx}.scale``
+        keys, and ``retain_traces=False`` across all monitors.
 
         ``bw`` is an additive mapping with optional ``global`` BW monitor and
         ``local`` mapping from subnetwork names to BW monitors. Each monitor
@@ -2202,6 +2959,14 @@ class CppHybridBackend:
                 or not isinstance(nstep, (int, np.integer))
                 or nstep <= 0):
             raise ValueError("nstep must be a positive integer")
+        if rng_mode is not None and rng_mode not in ("philox", "numpy"):
+            raise ValueError(
+                f"Unsupported rng_mode {rng_mode!r}; expected 'philox' or 'numpy'."
+            )
+        if seed is not None:
+            if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)):
+                raise ValueError("seed must be an integer")
+            seed = int(seed)
 
         online_feat_names = []
         tier2_feat_names = []
@@ -2218,27 +2983,75 @@ class CppHybridBackend:
                             f"unknown feature {f!r}; choices: "
                             f"{sorted(_feat_mod.FEATURES)}"
                         )
-                else:
+                elif callable(f):
                     tier2_feat_names.append(f)
+                else:
+                    raise TypeError(
+                        f"Unsupported sweep feature {f!r}; expected a feature name "
+                        "string or callable."
+                    )
+
+        if bw is not None:
+            if not isinstance(bw, dict) or not bw or set(bw) - {"global", "local"}:
+                raise ValueError("bw must contain global and/or local placements")
+            local_bw = bw.get("local", {})
+            global_bw = bw.get("global")
+            if not isinstance(local_bw, dict) or (not local_bw and global_bw is None):
+                raise ValueError("bw requires at least one global or local monitor")
+            subnet_names = {sn.name for sn in network_set.subnets}
+            if set(local_bw) - subnet_names:
+                raise ValueError("bw local contains unknown subnetwork names")
+            if (global_bw is not None and not isinstance(global_bw, BalloonWindkessel)
+                    or any(not isinstance(m, BalloonWindkessel) for m in local_bw.values())):
+                raise TypeError("bw placements require BalloonWindkessel monitors")
+            if monitor not in ("none", "tavg") or bold_period is not None or features:
+                raise ValueError("bw supports only monitor='none' or 'tavg', without bold_period or features")
+
+        # Reject Structural sweep parameters (e.g. Hopfield.dynamic,
+        # ReducedSet*.number_of_modes/nu/nv) upfront before choosing v1 vs v2.
+        self._validate_no_structural_sweep_params(network_set, params)
+
+        use_v2 = (
+            self._needs_v2_ir(
+                network_set,
+                param_grid=params,
+                monitors=monitor,
+                retain_traces=retain_traces,
+            )
+            or (not retain_traces and (bold_period is not None or bool(tier2_feat_names)))
+        )
+        if use_v2:
+            return self._sweep_v2(
+                network_set,
+                params,
+                int(nstep),
+                n_workers=n_workers,
+                monitor=monitor,
+                monitor_period=int(monitor_period),
+                bold_period=bold_period,
+                chunk_size=chunk_size,
+                initial_states=initial_states,
+                node_indices=node_indices,
+                width=width,
+                progress=bool(progress),
+                features=features,
+                noise_seeds=noise_seeds,
+                shared_noise=shared_noise,
+                rng_mode=rng_mode,
+                seed=seed,
+                bw=bw,
+                retain_traces=bool(retain_traces),
+            )
+
+        if not retain_traces and monitor == "tavg":
+            monitor = "features" if online_feat_names else "none"
 
         targets, sweep_values = self._resolve_sweep(network_set, params)
         analysis = self._analyse(network_set)
         bw_global_spec, bw_local_specs, bw_gather = None, {}, None
         if bw is not None:
-            if not isinstance(bw, dict) or not bw or set(bw) - {"global", "local"}:
-                raise ValueError("bw must contain global and/or local placements")
             local = bw.get("local", {})
             global_monitor = bw.get("global")
-            if not isinstance(local, dict) or (not local and global_monitor is None):
-                raise ValueError("bw requires at least one global or local monitor")
-            names = {sn.name for sn in analysis.subnets}
-            if set(local) - names:
-                raise ValueError("bw local contains unknown subnetwork names")
-            if (global_monitor is not None and not isinstance(global_monitor, BalloonWindkessel)
-                    or any(not isinstance(m, BalloonWindkessel) for m in local.values())):
-                raise TypeError("bw placements require BalloonWindkessel monitors")
-            if monitor not in ("none", "tavg") or bold_period is not None or features:
-                raise ValueError("bw supports only monitor='none' or 'tavg', without bold_period or features")
             compiled = CompiledCppSim(self, analysis, network_set, None, width)
             for sn in analysis.subnets:
                 if sn.name in local:
@@ -2284,6 +3097,7 @@ class CppHybridBackend:
             online_feat_names=online_feat_names,
             noise_seeds=noise_seeds,
             shared_noise=shared_noise,
+            seed=seed,
             bw_global_spec=bw_global_spec, bw_local_specs=bw_local_specs,
             bw_gather=bw_gather,
         )
@@ -2448,7 +3262,7 @@ class CppHybridBackend:
         initial_states, width, n_workers, _time_mod, label,
         progress=False, chunk_size=1, need_tavg=True, need_ctavg=True,
         want_raw_kind=0, monitor_period=1, want_bold=False, bold_period=2000.0,
-        online_feat_names=(), noise_seeds=None, shared_noise=False,
+        online_feat_names=(), noise_seeds=None, shared_noise=False, seed=None,
         bw_global_spec=None, bw_local_specs=None, bw_gather=None,
     ):
         n_sweeps = sweep_values.shape[0]
@@ -2512,9 +3326,14 @@ class CppHybridBackend:
                             for w in range(width)
                         ]
                     elif shared_noise:
-                        lk = int(sn.noise_seed) & 0xFFFFFFFFFFFFFFFF
+                        base_seed = (
+                            int(seed) if seed is not None else int(sn.noise_seed)
+                        ) & 0xFFFFFFFFFFFFFFFF
+                        lk = base_seed
                     else:
-                        base_seed = int(sn.noise_seed) & 0xFFFFFFFFFFFFFFFF
+                        base_seed = (
+                            int(seed) if seed is not None else int(sn.noise_seed)
+                        ) & 0xFFFFFFFFFFFFFFFF
                         lk = [
                             ((base_seed + lo + w) & 0xFFFFFFFFFFFFFFFF)
                             if (lo + w) < hi else
@@ -2617,7 +3436,7 @@ class CppHybridBackend:
         width: Optional[int] = None,
         **monitors,
     ):
-        """Legacy nb_hybrid-style sweep entry point."""
+        """Legacy hybrid sweep entry point."""
         import time as _time_mod
         from . import notebook as _nb_sugar
 
@@ -2650,6 +3469,9 @@ class CppHybridBackend:
                 )
             else:
                 targets.append(("model", desc["subnet"], desc["param"]))
+        self._validate_no_structural_sweep_descriptor(
+            network_set, sweep_descriptor, reject_derived_recompute=True
+        )
         analysis = self._analyse(network_set)
         if width is None:
             width = _nb_sugar.default_width(sweep_values.shape[0], network_set)

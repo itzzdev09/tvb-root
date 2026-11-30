@@ -39,19 +39,21 @@ static T dict_get_or(const nb::dict &d, const char *key, T defval) {
 static std::vector<int> to_int_vec(nb::handle h) {
   std::vector<int> out;
   if (h.is_none()) return out;
-  try {
-    auto arr = nb::cast<nb::ndarray<nb::numpy, const int32_t, nb::c_contig>>(h);
-    out.assign(arr.data(), arr.data() + arr.size());
-    return out;
-  } catch (const std::exception &) {
+  {
+    nb::ndarray<nb::numpy, const int32_t, nb::c_contig> arr;
+    if (nb::try_cast(h, arr)) {
+      out.assign(arr.data(), arr.data() + arr.size());
+      return out;
+    }
   }
-  try {
-    auto arr = nb::cast<nb::ndarray<nb::numpy, const int64_t, nb::c_contig>>(h);
-    out.resize(arr.size());
-    const int64_t *p = arr.data();
-    for (size_t i = 0; i < arr.size(); i++) out[i] = static_cast<int>(p[i]);
-    return out;
-  } catch (const std::exception &) {
+  {
+    nb::ndarray<nb::numpy, const int64_t, nb::c_contig> arr;
+    if (nb::try_cast(h, arr)) {
+      out.resize(arr.size());
+      const int64_t *p = arr.data();
+      for (size_t i = 0; i < arr.size(); i++) out[i] = static_cast<int>(p[i]);
+      return out;
+    }
   }
   auto seq = nb::cast<nb::sequence>(h);
   for (auto item : seq) out.push_back(nb::cast<int>(item));
@@ -94,29 +96,32 @@ static std::vector<int> to_checked_indices(nb::handle h, size_t upper_bound,
 static std::vector<uint64_t> to_u64_vec(nb::handle h) {
   std::vector<uint64_t> out;
   if (h.is_none()) return out;
-  try {
-    auto arr = nb::cast<nb::ndarray<nb::numpy, const uint64_t, nb::c_contig>>(h);
-    out.assign(arr.data(), arr.data() + arr.size());
-    return out;
-  } catch (const std::exception &) {
+  {
+    nb::ndarray<nb::numpy, const uint64_t, nb::c_contig> arr;
+    if (nb::try_cast(h, arr)) {
+      out.assign(arr.data(), arr.data() + arr.size());
+      return out;
+    }
   }
-  try {
-    auto arr = nb::cast<nb::ndarray<nb::numpy, const int64_t, nb::c_contig>>(h);
-    out.resize(arr.size());
-    const int64_t *p = arr.data();
-    for (size_t i = 0; i < arr.size(); i++)
-      out[i] = static_cast<uint64_t>(p[i]);
-    return out;
-  } catch (const std::exception &) {
+  {
+    nb::ndarray<nb::numpy, const int64_t, nb::c_contig> arr;
+    if (nb::try_cast(h, arr)) {
+      out.resize(arr.size());
+      const int64_t *p = arr.data();
+      for (size_t i = 0; i < arr.size(); i++)
+        out[i] = static_cast<uint64_t>(p[i]);
+      return out;
+    }
   }
-  try {
-    auto arr = nb::cast<nb::ndarray<nb::numpy, const uint32_t, nb::c_contig>>(h);
-    out.resize(arr.size());
-    const uint32_t *p = arr.data();
-    for (size_t i = 0; i < arr.size(); i++)
-      out[i] = static_cast<uint64_t>(p[i]);
-    return out;
-  } catch (const std::exception &) {
+  {
+    nb::ndarray<nb::numpy, const uint32_t, nb::c_contig> arr;
+    if (nb::try_cast(h, arr)) {
+      out.resize(arr.size());
+      const uint32_t *p = arr.data();
+      for (size_t i = 0; i < arr.size(); i++)
+        out[i] = static_cast<uint64_t>(p[i]);
+      return out;
+    }
   }
   auto seq = nb::cast<nb::sequence>(h);
   for (auto item : seq) out.push_back(nb::cast<uint64_t>(item));
@@ -126,19 +131,21 @@ static std::vector<uint64_t> to_u64_vec(nb::handle h) {
 static std::vector<float> to_float_vec(nb::handle h) {
   std::vector<float> out;
   if (h.is_none()) return out;
-  try {
-    auto arr = nb::cast<nb::ndarray<nb::numpy, const float, nb::c_contig>>(h);
-    out.assign(arr.data(), arr.data() + arr.size());
-    return out;
-  } catch (const std::exception &) {
+  {
+    nb::ndarray<nb::numpy, const float, nb::c_contig> arr;
+    if (nb::try_cast(h, arr)) {
+      out.assign(arr.data(), arr.data() + arr.size());
+      return out;
+    }
   }
-  try {
-    auto arr = nb::cast<nb::ndarray<nb::numpy, const double, nb::c_contig>>(h);
-    out.resize(arr.size());
-    const double *p = arr.data();
-    for (size_t i = 0; i < arr.size(); i++) out[i] = static_cast<float>(p[i]);
-    return out;
-  } catch (const std::exception &) {
+  {
+    nb::ndarray<nb::numpy, const double, nb::c_contig> arr;
+    if (nb::try_cast(h, arr)) {
+      out.resize(arr.size());
+      const double *p = arr.data();
+      for (size_t i = 0; i < arr.size(); i++) out[i] = static_cast<float>(p[i]);
+      return out;
+    }
   }
   auto seq = nb::cast<nb::sequence>(h);
   for (auto item : seq) out.push_back(nb::cast<float>(item));
@@ -148,19 +155,21 @@ static std::vector<float> to_float_vec(nb::handle h) {
 static std::vector<double> to_double_vec(nb::handle h) {
   std::vector<double> out;
   if (h.is_none()) return out;
-  try {
-    auto arr = nb::cast<nb::ndarray<nb::numpy, const double, nb::c_contig>>(h);
-    out.assign(arr.data(), arr.data() + arr.size());
-    return out;
-  } catch (const std::exception &) {
+  {
+    nb::ndarray<nb::numpy, const double, nb::c_contig> arr;
+    if (nb::try_cast(h, arr)) {
+      out.assign(arr.data(), arr.data() + arr.size());
+      return out;
+    }
   }
-  try {
-    auto arr = nb::cast<nb::ndarray<nb::numpy, const float, nb::c_contig>>(h);
-    out.resize(arr.size());
-    const float *p = arr.data();
-    for (size_t i = 0; i < arr.size(); i++) out[i] = static_cast<double>(p[i]);
-    return out;
-  } catch (const std::exception &) {
+  {
+    nb::ndarray<nb::numpy, const float, nb::c_contig> arr;
+    if (nb::try_cast(h, arr)) {
+      out.resize(arr.size());
+      const float *p = arr.data();
+      for (size_t i = 0; i < arr.size(); i++) out[i] = static_cast<double>(p[i]);
+      return out;
+    }
   }
   auto seq = nb::cast<nb::sequence>(h);
   for (auto item : seq) out.push_back(nb::cast<double>(item));
@@ -168,18 +177,25 @@ static std::vector<double> to_double_vec(nb::handle h) {
 }
 
 static void extract_2d_shape(nb::handle h, int &rows, int &cols) {
-  try {
-    auto arr = nb::cast<nb::ndarray<nb::numpy, const float, nb::c_contig>>(h);
-    if (arr.ndim() != 2) throw std::runtime_error("expected 2D float32 array");
-    rows = static_cast<int>(arr.shape(0));
-    cols = static_cast<int>(arr.shape(1));
-    return;
-  } catch (const std::exception &) {
+  {
+    nb::ndarray<nb::numpy, const float, nb::c_contig> arr;
+    if (nb::try_cast(h, arr)) {
+      if (arr.ndim() != 2) throw std::runtime_error("expected 2D float32 array");
+      rows = static_cast<int>(arr.shape(0));
+      cols = static_cast<int>(arr.shape(1));
+      return;
+    }
   }
-  auto arr = nb::cast<nb::ndarray<nb::numpy, const double, nb::c_contig>>(h);
-  if (arr.ndim() != 2) throw std::runtime_error("expected 2D float64 array");
-  rows = static_cast<int>(arr.shape(0));
-  cols = static_cast<int>(arr.shape(1));
+  {
+    nb::ndarray<nb::numpy, const double, nb::c_contig> arr;
+    if (nb::try_cast(h, arr)) {
+      if (arr.ndim() != 2) throw std::runtime_error("expected 2D float64 array");
+      rows = static_cast<int>(arr.shape(0));
+      cols = static_cast<int>(arr.shape(1));
+      return;
+    }
+  }
+  throw std::runtime_error("expected 2D float32 or float64 array");
 }
 
 static nb::dict kmon_state_to_dict(const KMonState &st) {
@@ -212,11 +228,8 @@ static nb::dict kmon_state_to_dict(const KMonState &st) {
   d["stock"] = stk;
   d["stock_pos"] = st.stock_pos;
 
-  auto bws = make_owned_array<float>({st.bw_state.size()});
-  if (!st.bw_state.empty())
-    std::memcpy(bws.data(), st.bw_state.data(),
-                st.bw_state.size() * sizeof(float));
-  d["bw_state"] = bws;
+  // Empty legacy field retained in exported snapshot dicts for schema compatibility.
+  d["bw_state"] = make_owned_array<float>({0});
   return d;
 }
 
@@ -236,7 +249,6 @@ static KMonState dict_to_kmon_state(const nb::dict &d) {
   st.interim_count = dict_get_or<uint32_t>(d, "interim_count", 0);
   if (d.contains("stock")) st.stock = to_float_vec(d["stock"]);
   st.stock_pos = dict_get_or<uint32_t>(d, "stock_pos", 0);
-  if (d.contains("bw_state")) st.bw_state = to_float_vec(d["bw_state"]);
   return st;
 }
 
@@ -245,6 +257,8 @@ static KMonState dict_to_legacy_sibling_state(const nb::dict &d, const char *lab
     if (!d.contains(key) || !PyLong_CheckExact(d[key].ptr()))
       throw std::runtime_error(std::string(label) + "invalid sibling snapshot counter: " + key);
   }
+  if (d.contains("bw_state") && nb::len(nb::handle(d["bw_state"].ptr())) != 0)
+    throw std::runtime_error(std::string(label) + "incompatible sibling snapshot buffers");
   return dict_to_kmon_state(d);
 }
 
@@ -583,14 +597,6 @@ static void parse_kmon_spec(nb::handle item, int n_src_v, int n_space,
         hrf = to_double_vec(d["hrf"]);
       out.configure_bold(slot, istep, ii, S, k1v0, fo, m_dt, n_src_v, n_space,
                          voi, hrf, cadence_K);
-    } else if (kind == KMON_BOLD_BW) {
-      const float bw_dt = dict_get_or<float>(d, "bw_dt", 0.0f);
-      std::vector<float> bwp;
-      if (d.contains("bw_params") && !d["bw_params"].is_none())
-        bwp = to_float_vec(d["bw_params"]);
-      const float *bwp_ptr = (bwp.size() >= 10) ? bwp.data() : nullptr;
-      out.configure_bold_bw(slot, istep, m_dt, n_src_v, n_space, voi, bw_dt,
-                            bwp_ptr, cadence_K);
     } else if (kind == KMON_SPATIAL_AVG) {
       if (d.contains("spatial_mean") && !d["spatial_mean"].is_none()) {
         int n_areas = 0, n_sn = 0;
@@ -673,9 +679,6 @@ static void parse_kmon_spec(nb::handle item, int n_src_v, int n_space,
   if (kind == KMON_BOLD) {
     out.configure_bold(slot, istep, ii, S, k1v0, fo, m_dt, n_src_v, n_space,
                        voi, hrf, 1u);
-  } else if (kind == KMON_BOLD_BW) {
-    out.configure_bold_bw(slot, istep, m_dt, n_src_v, n_space, voi, 0.0f,
-                          nullptr, 1u);
   } else if (kind == KMON_CTAVG) {
     out.configure_basic(slot, kind, istep, m_dt, n_cvar, n_space, n_modes, voi,
                         1u, false);
