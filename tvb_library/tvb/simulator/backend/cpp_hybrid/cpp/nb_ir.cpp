@@ -1,5 +1,5 @@
-// Nanobind bindings for the typed C++ IR (Layers 0-3) of TVB cpp_hybrid v2.
-// Exposed as the `_cpp_hybrid.ir` submodule via `cph::ir::bind_ir_module`.
+// Nanobind bindings for the TVB cpp_hybrid `_cpp_hybrid` extension module
+// and its typed C++ IR submodule (`_cpp_hybrid.ir`, Layers 0-3).
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
@@ -21,11 +21,16 @@
 #include <utility>
 #include <vector>
 
+#include "../cph_abi.hpp"
+#include "../cph_balloon_windkessel.hpp"
+#include "../cph_features.hpp"
+#include "../cph_isa_probe.hpp"
 #include "../cph_rng.hpp"
 #include "cph_compiled_network.hpp"
 #include "cph_enums.hpp"
 #include "cph_equations.hpp"
 #include "cph_ir_specs.hpp"
+#include "cph_isa_dispatch.hpp"
 #include "cph_model_registry.hpp"
 #include "cph_monitor_engines.hpp"
 #include "cph_monitor_plan.hpp"
@@ -34,7 +39,7 @@
 
 namespace nb = nanobind;
 
-namespace cph::ir {
+namespace cph {
 
 namespace {
 
@@ -57,6 +62,14 @@ nb::ndarray<nb::numpy, T> make_owned_array(const std::vector<size_t> &shape) {
                     [](void *p) noexcept { delete[] static_cast<T *>(p); });
   return nb::ndarray<nb::numpy, T>(buf, shape.size(), shape.data(), owner);
 }
+
+}  // namespace
+
+}  // namespace cph
+
+namespace cph::ir {
+
+namespace {
 
 template <typename DstT, typename SrcT>
 inline DstT checked_int_cast(SrcT v) {
@@ -2319,3 +2332,236 @@ void bind_ir_module(nb::module_ &parent) {
 }
 
 }  // namespace cph::ir
+
+namespace cph {
+
+namespace {
+
+// ---- Balloon-Windkessel nominal parameters (cph_balloon_windkessel.hpp) ----
+
+using BwParameters = balloon_windkessel::Parameters;
+constexpr std::pair<const char *, double BwParameters::*> bw_parameter_fields[] = {
+    {"signal_decay_s", &BwParameters::signal_decay_s},
+    {"flow_feedback_s2", &BwParameters::flow_feedback_s2},
+    {"transit_time_s", &BwParameters::transit_time_s},
+    {"grubb_exponent", &BwParameters::grubb_exponent},
+    {"resting_extraction", &BwParameters::resting_extraction},
+    {"intravascular_ratio", &BwParameters::intravascular_ratio},
+    {"frequency_offset_hz", &BwParameters::frequency_offset_hz},
+    {"relaxation_rate_per_s", &BwParameters::relaxation_rate_per_s},
+    {"echo_time_s", &BwParameters::echo_time_s},
+    {"resting_blood_volume", &BwParameters::resting_blood_volume},
+};
+
+nb::dict balloon_windkessel_nominal_params() {
+  nb::dict d;
+  for (const auto &[name, member] : bw_parameter_fields)
+    d[name] = balloon_windkessel::kNominalParameters.*member;
+  return d;
+}
+
+// ---- Feature extraction bindings (cph_features.hpp) ------------------------
+
+template <typename T>
+nb::dict compute_features_impl(
+    nb::ndarray<nb::numpy, const T, nb::ndim<2>, nb::c_contig> ts,
+    const std::vector<std::string> &names, double fs, int bins, int order,
+    nb::object lo, nb::object hi) {
+  const int n_series = static_cast<int>(ts.shape(0));
+  const int n_time = static_cast<int>(ts.shape(1));
+  FeatureParams p;
+  p.fs = fs;
+  p.bins = bins;
+  p.order = order;
+  if (!lo.is_none() && !hi.is_none()) {
+    p.has_band = true;
+    p.lo = nb::cast<double>(lo);
+    p.hi = nb::cast<double>(hi);
+  }
+  const T *ptr = ts.data();
+  std::vector<BatchFeatureOutput> res;
+  {
+    nb::gil_scoped_release nogil;
+    res = compute_batch_features<T>(ptr, n_series, n_time, names, p);
+  }
+
+  nb::dict out;
+  for (const auto &bo : res) {
+    if (bo.name == "psd_raw") {
+      auto freqs_arr = make_owned_array<double>({(size_t)bo.n_freq});
+      if (!bo.freqs.empty())
+        std::memcpy(freqs_arr.data(), bo.freqs.data(),
+                    bo.freqs.size() * sizeof(double));
+      auto psd_arr =
+          make_owned_array<double>({(size_t)n_series, (size_t)bo.n_freq});
+      if (!bo.data.empty())
+        std::memcpy(psd_arr.data(), bo.data.data(),
+                    bo.data.size() * sizeof(double));
+      out[nb::str(bo.name.c_str())] = nb::make_tuple(freqs_arr, psd_arr);
+    } else if (bo.name == "moments" || bo.name == "spectrum_stats" ||
+               bo.name == "spectrum_moments") {
+      auto arr = make_owned_array<double>(
+          {(size_t)bo.n_components, (size_t)n_series});
+      if (!bo.data.empty())
+        std::memcpy(arr.data(), bo.data.data(),
+                    bo.data.size() * sizeof(double));
+      out[nb::str(bo.name.c_str())] = arr;
+    } else {
+      auto arr = make_owned_array<double>({(size_t)n_series});
+      if (!bo.data.empty())
+        std::memcpy(arr.data(), bo.data.data(),
+                    bo.data.size() * sizeof(double));
+      out[nb::str(bo.name.c_str())] = arr;
+    }
+  }
+  return out;
+}
+
+struct py_online_feature_accum {
+  int width = 8;
+  std::unique_ptr<OnlineFeatureAccum<1>> a1;
+  std::unique_ptr<OnlineFeatureAccum<4>> a4;
+  std::unique_ptr<OnlineFeatureAccum<8>> a8;
+  std::unique_ptr<OnlineFeatureAccum<16>> a16;
+
+  explicit py_online_feature_accum(int width_ = 8) : width(width_) {
+    switch (width_) {
+      case 1:  a1  = std::make_unique<OnlineFeatureAccum<1>>();  break;
+      case 4:  a4  = std::make_unique<OnlineFeatureAccum<4>>();  break;
+      case 8:  a8  = std::make_unique<OnlineFeatureAccum<8>>();  break;
+      case 16: a16 = std::make_unique<OnlineFeatureAccum<16>>(); break;
+      default:
+        throw std::invalid_argument(
+            "OnlineFeatureAccum width must be one of {1, 4, 8, 16}");
+    }
+  }
+
+  template <typename F> void dispatch(F &&f) {
+    switch (width) {
+      case 1:  f(*a1);  break;
+      case 4:  f(*a4);  break;
+      case 8:  f(*a8);  break;
+      case 16: f(*a16); break;
+    }
+  }
+
+  template <typename F> void dispatch(F &&f) const {
+    switch (width) {
+      case 1:  f(*a1);  break;
+      case 4:  f(*a4);  break;
+      case 8:  f(*a8);  break;
+      case 16: f(*a16); break;
+    }
+  }
+
+  void reset(int n_voi, int n_node, double dt_sample = 1.0) {
+    dispatch([&](auto &a) { a.reset(n_voi, n_node, dt_sample); });
+  }
+
+  template <typename T>
+  void update_typed(nb::ndarray<nb::numpy, const T, nb::c_contig> obs_row) {
+    dispatch([&](auto &a) {
+      const size_t expected = a.num_series();
+      if (obs_row.size() != expected)
+        throw std::invalid_argument("OnlineFeatureAccum::update: size mismatch");
+      a.update(obs_row.data());
+    });
+  }
+
+  nb::dict finalize(const std::vector<std::string> &names,
+                    int order = 4) const {
+    nb::dict out;
+    dispatch([&](const auto &a) {
+      constexpr int W = std::remove_reference_t<decltype(a)>::WIDTH;
+      for (const auto &name : names) {
+        const int n_comp = OnlineFeatureAccum<W>::feature_components(name, order);
+        std::vector<size_t> shape;
+        if (name == "moments") {
+          shape = {(size_t)n_comp, (size_t)a.n_voi, (size_t)a.n_node, (size_t)W};
+        } else {
+          shape = {(size_t)a.n_voi, (size_t)a.n_node, (size_t)W};
+        }
+        auto arr = make_owned_array<double>(shape);
+        a.finalize_into(name, arr.data(), order);
+        out[nb::str(name.c_str())] = arr;
+      }
+    });
+    return out;
+  }
+};
+
+// Model metadata for the dfuns compiled into this module at build time:
+// class name -> {mid, n_parm, n_cvar, n_svar, parm_names, signature}, i.e.
+// the same shape dfungen's meta dict has. Read straight from the generated
+// table, so Python and the kernels cannot disagree about ids or parameter
+// order. Empty when the extension was built without the generated TU.
+nb::dict generic_model_table() {
+  nb::dict out;
+#ifdef CPH_HAVE_BUILTIN_GEN
+  const int n = cph_builtin_count();
+  for (int i = 0; i < n; i++) {
+    const cph_gen_entry *e = cph_builtin_entry(i);
+    if (e == nullptr || e->name == nullptr) continue;
+    nb::list parm;
+    for (int k = 0; k < e->n_parm; k++)
+      parm.append(nb::str(e->parm_names[k] ? e->parm_names[k] : ""));
+    nb::dict rec;
+    rec["mid"] = e->mid;
+    rec["n_parm"] = e->n_parm;
+    rec["n_cvar"] = e->n_cvar;
+    rec["n_svar"] = e->n_svar;
+    rec["parm_names"] = parm;
+    rec["signature"] = nb::str(e->signature ? e->signature : "");
+    out[nb::str(e->name)] = rec;
+  }
+#endif
+  return out;
+}
+
+}  // namespace
+
+}  // namespace cph
+
+NB_MODULE(_cpp_hybrid, m) {
+  m.doc() = "C++ hybrid simulator core (typed IR + runtime SIMD kernels)";
+  m.def("active_isa", &cph::active_isa_name);
+  m.def("cpp_executor_supported", &cph::cpp_executor_supported);
+  m.def("isa_dot_probe",
+        [](nb::ndarray<nb::numpy, const float, nb::c_contig> a,
+           nb::ndarray<nb::numpy, const float, nb::c_contig> b) {
+          if (a.ndim() != 1 || b.ndim() != 1)
+            throw std::invalid_argument(
+                "isa_dot_probe expects 1D float32 arrays");
+          if (a.shape(0) != b.shape(0))
+            throw std::invalid_argument("isa_dot_probe: array length mismatch");
+          if (a.shape(0) > (size_t)std::numeric_limits<int>::max())
+            throw std::invalid_argument("isa_dot_probe: array too large");
+          return cph::isa_dot_probe_dispatch(a.data(), b.data(),
+                                             static_cast<int>(a.shape(0)));
+        },
+        nb::arg("a"), nb::arg("b"));
+  m.def("generic_model_table", &cph::generic_model_table);
+  m.def("balloon_windkessel_nominal_params",
+        &cph::balloon_windkessel_nominal_params);
+  m.def("compute_features", &cph::compute_features_impl<float>,
+        nb::arg("ts"), nb::arg("names"), nb::arg("fs") = 1.0,
+        nb::arg("bins") = 20, nb::arg("order") = 4,
+        nb::arg("lo") = nb::none(), nb::arg("hi") = nb::none());
+  m.def("compute_features", &cph::compute_features_impl<double>,
+        nb::arg("ts"), nb::arg("names"), nb::arg("fs") = 1.0,
+        nb::arg("bins") = 20, nb::arg("order") = 4,
+        nb::arg("lo") = nb::none(), nb::arg("hi") = nb::none());
+
+  nb::class_<cph::py_online_feature_accum>(m, "OnlineFeatureAccum")
+      .def(nb::init<int>(), nb::arg("width") = 8)
+      .def("reset", &cph::py_online_feature_accum::reset,
+           nb::arg("n_voi"), nb::arg("n_node"), nb::arg("dt_sample") = 1.0)
+      .def("update", &cph::py_online_feature_accum::update_typed<float>,
+           nb::arg("obs_row"))
+      .def("update", &cph::py_online_feature_accum::update_typed<double>,
+           nb::arg("obs_row"))
+      .def("finalize", &cph::py_online_feature_accum::finalize,
+           nb::arg("names"), nb::arg("order") = 4);
+
+  cph::ir::bind_ir_module(m);
+}

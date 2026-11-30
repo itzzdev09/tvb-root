@@ -109,11 +109,9 @@ jobs:
         working-directory: tvb_library
         run: |
           python -m pytest tvb/tests/library/simulator/backend/test_balloon_windkessel_reference.py \
-                            tvb/tests/library/simulator/backend/test_cpp_hybrid_balloon_windkessel_stream.py \
                             tvb/tests/library/simulator/backend/test_cpp_hybrid_local_balloon_windkessel.py \
                             tvb/tests/library/simulator/backend/test_cpp_hybrid_global_balloon_windkessel.py \
                             tvb/tests/library/simulator/backend/test_cpp_hybrid_balloon_windkessel_sweep.py \
-                            tvb/tests/library/simulator/backend/test_cpp_hybrid_complete_windows.py \
                             tvb/tests/library/simulator/backend/test_cpp_hybrid_global_coclock_windows.py \
                             tvb/tests/library/simulator/backend/test_cpp_hybrid_public_balloon_windkessel.py \
                             tvb/tests/library/simulator/backend/test_cpp_hybrid_public_windows.py \
@@ -127,10 +125,10 @@ jobs:
       - name: Run the public regional Balloon-Windkessel demo
         run: python tvb_documentation/demos/cpp_hybrid_balloon_windkessel.py
 
-      - name: Auto-rebuild smoke test (touch _core.cpp and cpp/nb_ir.cpp, fresh import)
+      - name: Auto-rebuild smoke test (touch cpp/nb_ir.cpp, fresh import)
         working-directory: tvb_library
         run: |
-          touch tvb/simulator/backend/cpp_hybrid/_core.cpp tvb/simulator/backend/cpp_hybrid/cpp/nb_ir.cpp
+          touch tvb/simulator/backend/cpp_hybrid/cpp/nb_ir.cpp
           python -c "import tvb.simulator.backend.cpp_hybrid; print('rebuilt + import OK')"
 
       - name: Build wheel (contains the compiled extension)

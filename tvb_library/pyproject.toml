@@ -28,7 +28,7 @@
 [build-system]
 # scikit-build-core drives the whole tvb-library build: it collects the pure
 # Python `tvb` package tree AND compiles the nanobind C++ hybrid simulator
-# extension (tvb/simulator/backend/cpp_hybrid/_core.cpp + cpp/nb_ir.cpp) so a
+# extension (tvb/simulator/backend/cpp_hybrid/cpp/nb_ir.cpp) so a
 # single `pip install tvb-library` — editable, from a wheel, or from an sdist —
 # delivers the compiled backend.
 #
@@ -180,7 +180,7 @@ py-api = "cp312"
 # In-place editable install: the extension is compiled straight into the
 # source tree (`tvb/simulator/backend/cpp_hybrid/_cpp_hybrid.abi3.so`), which
 # is how this repo is developed (PYTHONPATH=tvb_library). `rebuild = true`
-# re-runs `cmake --build` on first import when _core.cpp changes.
+# re-runs `cmake --build` on first import when cpp/nb_ir.cpp changes.
 [tool.scikit-build.editable]
 mode = "inplace"
 rebuild = true

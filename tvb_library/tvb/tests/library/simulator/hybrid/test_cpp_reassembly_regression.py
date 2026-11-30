@@ -42,7 +42,7 @@ def _run_python(name, initial_state):
 
 
 def test_cpp_nonmerged_reassembly_concatenates_nodes_and_preserves_vois():
-    pytest.importorskip("tvb.simulator.backend.cpp_hybrid")
+    pytest.importorskip("tvb.simulator.backend.cpp_hybrid._cpp_hybrid")
     left_initial = np.array(
         [[[0.03], [0.05]], [[-1.2], [-0.7]]], dtype=np.float64
     )

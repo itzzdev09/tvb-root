@@ -61,36 +61,38 @@ def _oracle(nstep, period=20.0):
 
 
 def test_hybrid_consumes_native_bw_stream_with_observed_order_and_timing(cpp, monkeypatch):
-    real_sim = cpp.Sim
+    ir = cpp._cpp_hybrid.ir
+    orig_plan = cpp.CompiledCppSim._plan_run
+    orig_run = cpp.CompiledCppSim._run_ir_runner
     specs, drains = [], []
 
-    class TracedSim:
-        def __init__(self, width):
-            self.sim = real_sim(width)
+    def spy_plan(self, **kwargs):
+        plan_info = orig_plan(self, **kwargs)
+        specs.extend(plan_info["ir_specs"])
+        return plan_info
 
-        def __getattr__(self, name):
-            return getattr(self.sim, name)
+    def spy_run(self, runner, compiled_net, nstep, rng_mode, **kwargs):
+        [(times, data)] = orig_run(self, runner, compiled_net, nstep, rng_mode, **kwargs)
+        drains.append((np.asarray(times).copy(), np.asarray(data).copy()))
+        # Demonstrate the public return consumes this binding's actual rows
+        # rather than recomputing BOLD or regenerating times on the host.
+        return [(np.asarray(times) + 0.25, np.asarray(data) + 4)]
 
-        def set_global_monitors(self, gather, attachments):
-            specs.extend(attachments)
-            self.sim.set_global_monitors(gather, attachments)
-
-        def take_global_monitor_outputs(self):
-            [(times, data)] = self.sim.take_global_monitor_outputs()
-            drains.append((times, data))
-            # Demonstrate the public return consumes this binding's actual rows
-            # rather than recomputing BOLD or regenerating times on the host.
-            return [(times + 0.25, data + 4)]
-
-    monkeypatch.setattr(cpp, "Sim", TracedSim)
+    monkeypatch.setattr(cpp.CompiledCppSim, "_plan_run", spy_plan)
+    monkeypatch.setattr(cpp.CompiledCppSim, "_run_ir_runner", spy_run)
     nstep = 243
     sim = Simulator(nets=_network(), backend="cpp", simulation_length=nstep * DT,
                     monitors=[_monitor()])
     sim.configure()
     [(times, data)] = sim.run(initial_conditions=[INITIAL])
-    assert specs == [dict(slot=0, kind=10, dt=DT, istep=8, voi=[0],
-                          bw_drive_baseline=BASELINE, bw_drive_scale=SCALE,
-                          bw_stream_params=asdict(NOMINAL_PARAMETERS))]
+    assert len(specs) == 1
+    sp = specs[0]
+    assert sp.kind == ir.MonitorKind.BalloonWindkessel
+    assert sp.scope == ir.MonitorScope.Global
+    assert sp.period == pytest.approx(20.0)
+    assert list(sp.voi_indices) == [0]
+    assert sp.bw_drive_baseline == pytest.approx(BASELINE)
+    assert sp.bw_drive_scale == pytest.approx(SCALE)
     [(native_t, native_x)] = drains
     expected_t, releases, expected_x = _oracle(nstep)
     assert times.shape == native_t.shape == (30,)
@@ -112,8 +114,9 @@ def test_bw_causal_close_and_resume_with_both_open_windows(cpp):
     )
     assert before_t.shape == (0,)
     assert before_x.shape == (0, 1, 3, 1)
-    state, = snapshot["kmon_global_states"]
-    assert state["kind"] == 10 and state["bw_drive_count"] == 3 and state["accum_count"] == 2
+    assert snapshot["step"] == 7
+    assert isinstance(snapshot["ir_checkpoint"], bytes) and len(snapshot["ir_checkpoint"]) > 0
+    assert snapshot["monitor_sig"]["has_strict_global_bw"] is True
     [[(closed_t, closed_x)]], snapshot = be.compile(net).resume(
         snapshot, 1, monitors=[bw], return_snapshot=True,
     )
@@ -138,8 +141,9 @@ def test_bw_projection_resume_rearms_effective_gain_and_keeps_open_windows(cpp):
     compiled, bw, projection = be.compile(net), _monitor(), _projection()
     before, snapshot = compiled.run(7, chunk_size=3, monitors=[bw, projection],
                                     initial_states=[INITIAL], return_snapshot=True)
-    assert snapshot["kmon_global_states"][1]["accum_count"] == 7
-    assert "window_config" in snapshot["kmon_global_states"][1]
+    assert snapshot["step"] == 7
+    assert compiled._last_runner.export_monitor_projection_state(1).accum_count == 7
+    assert snapshot["monitor_sig"]["has_strict_global_bw"] is True
     assert "bw_projection_identities" not in snapshot
     whole = be.compile(net).run(16, monitors=[bw, _projection()], initial_states=[INITIAL])
     means = INITIAL[1, :, 0] + np.array([4.5, 12.5])[:, None] * DT * SLOPE[1, :, 0]
@@ -161,7 +165,7 @@ def test_bw_projection_resume_rearms_effective_gain_and_keeps_open_windows(cpp):
         np.testing.assert_array_equal(np.concatenate((part_x, tail_x)), full_x)
 
 
-@pytest.mark.parametrize("change", ["gain", "period", "voi", "reference", "missing_identity"])
+@pytest.mark.parametrize("change", ["gain", "period", "voi", "reference", "wrong_plan"])
 def test_bw_projection_resume_rejects_incompatible_attachment(cpp, change):
     be, net = cpp.CppHybridBackend(), _network(indices=None)
     bw, projection = _monitor(), _projection()
@@ -176,8 +180,9 @@ def test_bw_projection_resume_rejects_incompatible_attachment(cpp, change):
     elif change == "reference":
         projection.reference = "average"
     else:
-        snapshot["kmon_global_states"].pop()
-    with pytest.raises(RuntimeError, match="global complete window: .* snapshot"):
+        _, other = be.compile(net).run(7, monitors=[bw], initial_states=[INITIAL], return_snapshot=True)
+        snapshot["ir_checkpoint"] = other["ir_checkpoint"]
+    with pytest.raises(ValueError, match="Incompatible snapshot"):
         be.compile(net).resume(snapshot, 9, monitors=[bw, projection])
 
 
@@ -185,14 +190,15 @@ def test_bw_projection_sidecar_only_fingerprints_unstaged_companion(cpp):
     be, net = cpp.CppHybridBackend(), _network(indices=None)
     legacy = _projection(monitors.Projection)
     mons = [_monitor(), _projection(), legacy]
-    _, snapshot = be.compile(net).run(7, monitors=mons, initial_states=[INITIAL], return_snapshot=True)
+    compiled = be.compile(net)
+    _, snapshot = compiled.run(7, monitors=mons, initial_states=[INITIAL], return_snapshot=True)
     gain = np.array([[1., 2., 0.], [0., 1., -1.]], dtype="<f4")
     assert snapshot["bw_projection_identities"] == {
         2: (8, 1, DT, (0,), ((2, 3), sha256(gain).hexdigest()), None),
     }
     assert "coclock_projection_identities" not in snapshot
-    assert "window_config" not in snapshot["kmon_global_states"][2]
-    assert snapshot["kmon_global_states"][2]["accum_count"] == 7
+    assert snapshot["monitor_sig"]["checked_proj_key"] == "bw_projection_identities"
+    assert compiled._last_runner.export_monitor_projection_state(2).accum_count == 7
 
     [(bw_t, bw_x)], _, [(proj_t, proj_x)] = be.compile(net).resume(snapshot, 9, monitors=mons)
     expected_t, _, expected_bw = _oracle(16)
@@ -221,8 +227,7 @@ def test_bw_global_projection_companion_rejects_observation_noise(cpp, resuming)
             target.resume(snapshot, 9, monitors=requested)
         else:
             target.run(16, monitors=requested, initial_states=[INITIAL])
-    assert target._sim.t_abs() == (7 if resuming else 0)
-    assert target._sim.get_global_monitor_states() == []
+    assert target._last_runner is None
 
 
 @pytest.mark.parametrize("noisy", [False, True], ids=["noise-none", "noise-nonzero"])
@@ -240,25 +245,14 @@ def test_legacy_projection_resume_still_accepts_snapshot_without_bw_identity(cpp
 
 
 def test_bw_drains_each_native_call_and_keeps_existing_point_window_and_hrf(cpp, monkeypatch):
-    real_sim = cpp.Sim
+    orig_run = cpp.CompiledCppSim._run_ir_runner
     calls = []
 
-    class TracedSim:
-        def __init__(self, width):
-            self.sim = real_sim(width)
+    def spy_run(self, runner, compiled_net, nstep, rng_mode, **kwargs):
+        calls.append(int(nstep))
+        return orig_run(self, runner, compiled_net, nstep, rng_mode, **kwargs)
 
-        def __getattr__(self, name):
-            return getattr(self.sim, name)
-
-        def run(self, *args, **kwargs):
-            calls.append("run")
-            return self.sim.run(*args, **kwargs)
-
-        def take_global_monitor_outputs(self):
-            calls.append("drain")
-            return self.sim.take_global_monitor_outputs()
-
-    monkeypatch.setattr(cpp, "Sim", TracedSim)
+    monkeypatch.setattr(cpp.CompiledCppSim, "_run_ir_runner", spy_run)
     be = cpp.CppHybridBackend()
     companions = [monitors.RawVoi(variables_of_interest=np.array([1])),
                   monitors.SubSample(period=3 * DT), monitors.TemporalAverage(period=4 * DT),
@@ -268,7 +262,7 @@ def test_bw_drains_each_native_call_and_keeps_existing_point_window_and_hrf(cpp,
         _network(stochastic=True), steps, monitors=[_monitor(), *companions],
         initial_states=[INITIAL],
     )
-    assert calls == ["run", "drain"] * steps
+    assert calls == [steps]
     expected_t, _, expected_x = _oracle(steps)
     np.testing.assert_array_equal(times, expected_t)
     np.testing.assert_allclose(data[:, 0, :, 0], expected_x, atol=1e-10, rtol=1e-7)
@@ -299,13 +293,13 @@ def test_bw_resume_rejects_incompatible_full_snapshot(cpp, change):
     net = _network()
     _, snapshot = be.compile(net).run(7, monitors=mons, return_snapshot=True,
                                       initial_states=[INITIAL])
-    error, match = RuntimeError, "snapshot"
+    match = "Incompatible snapshot"
     if change == "missing":
-        del snapshot["kmon_global_states"]
-        error, match = ValueError, "requires global monitor snapshot state"
+        del snapshot["ir_checkpoint"]
+        match = "missing 'ir_checkpoint'"
     elif change == "omit_monitor":
         mons = None
-        error, match = ValueError, "requires the compatible global monitors"
+        match = "requires the compatible global monitors"
     elif change == "period":
         mons[0] = _monitor(period=30.0)
     elif change == "voi":
@@ -315,8 +309,9 @@ def test_bw_resume_rejects_incompatible_full_snapshot(cpp, change):
     elif change == "calibration":
         mons[0] = _monitor(drive_scale=0.0)
     else:
-        snapshot["kmon_global_states"].pop()
-    with pytest.raises(error, match=match):
+        _, other = be.compile(net).run(7, monitors=[mons[0]], return_snapshot=True, initial_states=[INITIAL])
+        snapshot["ir_checkpoint"] = other["ir_checkpoint"]
+    with pytest.raises(ValueError, match=match):
         be.compile(net).resume(snapshot, 1, monitors=mons)
 
 

@@ -175,13 +175,17 @@ def isolated_backend(monkeypatch):
     import tempfile
     from pathlib import Path
 
+    from tvb.simulator.backend.cpp_hybrid import ir_adapters as _ir_adapters
+
     cache_dir = Path(tempfile.mkdtemp(prefix="tvb_buildgen_cache_"))
     saved = (cphb._GEN_LIB, dict(cphb._GEN_IDS), dict(cphb._GEN_META),
              cphb._BUILTIN_TABLE, CppHybridBackend._CACHE_DIR,
-             os.environ.get("TVB_CPP_HYBRID_CACHE_DIR"))
+             os.environ.get("TVB_CPP_HYBRID_CACHE_DIR"),
+             dict(_ir_adapters._CUSTOM_DFUN_CACHE))
     monkeypatch.setenv("TVB_CPP_HYBRID_CACHE_DIR", str(cache_dir))
     CppHybridBackend._CACHE_DIR = None
     cphb._GEN_LIB, cphb._GEN_IDS, cphb._GEN_META = {}, {}, {}
+    _ir_adapters._CUSTOM_DFUN_CACHE.clear()
     try:
         yield cache_dir
     finally:
@@ -189,6 +193,8 @@ def isolated_backend(monkeypatch):
                                                          saved[2])
         cphb._BUILTIN_TABLE = saved[3]
         CppHybridBackend._CACHE_DIR = saved[4]
+        _ir_adapters._CUSTOM_DFUN_CACHE.clear()
+        _ir_adapters._CUSTOM_DFUN_CACHE.update(saved[6])
 
 
 @pytest.fixture
@@ -361,9 +367,9 @@ def test_emitted_entry_symbol_matches_the_core_declaration():
     assert "int cph_builtin_dfun(int model_id," in build_src
 
     pkg_dir = Path(cphb.__file__).parent
-    core_src = (pkg_dir / "_core.cpp").read_text()
+    core_src = (pkg_dir / "cpp" / "nb_ir.cpp").read_text()
     abi_src = (pkg_dir / "cph_abi.hpp").read_text()
-    assert '#include "cph_abi.hpp"' in core_src
+    assert '#include "../cph_abi.hpp"' in core_src
     assert "#ifdef CPH_HAVE_BUILTIN_GEN" in abi_src
     assert "int cph_builtin_dfun(int model_id," in abi_src
     assert "int cph_builtin_count(void);" in abi_src
@@ -1348,6 +1354,7 @@ def test_runtime_library_cache_a_b_a_interleaved(isolated_backend, monkeypatch,
     from tvb.basic.neotraits.api import Final, List
     from tvb.simulator.integrators import EulerDeterministic
 
+    ir = _cpp_hybrid.ir
     a_class = type(PROBE_NAME, (probe_class,), {
         "state_variable_dfuns": Final(default={"x": "a / tau", "y": "0.0"}),
     })
@@ -1369,69 +1376,114 @@ def test_runtime_library_cache_a_b_a_interleaved(isolated_backend, monkeypatch,
         return real_run(cmd, **kwargs)
 
     monkeypatch.setattr(dfungen.subprocess, "run", count_compile)
-    # Backend resolution must not mutate the low-level extension default.
-    cph_pkg.enable_generic_dfuns(0)
-    try:
-        backend = CppHybridBackend()
+    backend = CppHybridBackend()
 
-        def compile_model(index):
-            selected[0] = models[index]
-            network = _network([models[index]])
-            # Exercise both integration dispatch sites across SIMD widths.
-            if width in (4, 16):
-                network.subnets[0].scheme = EulerDeterministic(dt=DT)
-            return backend.compile(network, width=width)
+    def compile_model(index):
+        selected[0] = models[index]
+        network = _network([models[index]])
+        # Exercise both integration dispatch sites across SIMD widths.
+        if width in (4, 16):
+            network.subnets[0].scheme = EulerDeterministic(dt=DT)
+        return backend.compile(network, width=width)
 
-        a = compile_model(0)
-        a_sn = a._analysis.subnets[0]
-        a_entry = a_sn.runtime_library
-        cph_pkg.enable_generic_dfuns(a_entry.function_pointer)
-        low_level = _cpp_hybrid.Sim(width)
-        low_level.add_subnet(NNODES, 2, a_sn.n_parm, 1,
-                             a_sn.model_id, 1, 1, dt=DT)
-        low_level.set_opts(0, DT, 1)
-        low_level.set_subnet_params(0, np.broadcast_to(
-            a_sn.params[:, :, None], (NNODES, a_sn.n_parm, width)).copy())
-        b = compile_model(1)
-        b_entry = b._analysis.subnets[0].runtime_library
-        again = compile_model(0)
-        assert again._analysis.subnets[0].runtime_library is a_entry
-        assert a_entry is not b_entry
-        assert a_entry.ids == b_entry.ids  # intentionally overlapping dispatch ids
-        assert a_entry.metadata[PROBE_NAME]["parm_names"] != b_entry.metadata[PROBE_NAME]["parm_names"]
-        assert len(compilations) == 2
-        assert len(cphb._GEN_LIB) == 2
-        assert len(list(isolated_backend.rglob("models_gen.so"))) == 2
+    a = compile_model(0)
+    a_csn = a._compiled_net.subnets[0]
+    a_kernel = a_csn.custom_kernel
+    assert a_kernel is not None
+    a_lib_path = next(iter(cphb._GEN_LIB.keys()))
+    a_entry = cphb._GEN_LIB[a_lib_path]
 
-        # Loading B and then A again did not change the low-level default.
-        low_level.run(1)
-        np.testing.assert_allclose(np.asarray(low_level.get_subnet_state(0))[0],
-                                   2.0 * DT, rtol=1e-6)
-        # Old low-level callers still may change their process-wide default
-        # after add_subnet; bound backend subnets must ignore that change.
-        b_sn = b._analysis.subnets[0]
-        low_level.set_subnet_params(0, np.broadcast_to(
-            b_sn.params[:, :, None], (NNODES, b_sn.n_parm, width)).copy())
-        cph_pkg.enable_generic_dfuns(b_entry.function_pointer)
-        low_level.run(1)
-        np.testing.assert_allclose(np.asarray(low_level.get_subnet_state(0))[0],
-                                   -DT, rtol=1e-6)
+    # Direct low-level CustomDfunHandle.load + IrRunner / SweepRunner on A
+    low_handle_a = ir.CustomDfunHandle.load(
+        a_lib_path,
+        "cph_generic_dfun",
+        PROBE_NAME,
+        a_kernel.model_id,
+        a_kernel.n_svar,
+        a_kernel.n_cvar,
+        a_kernel.n_parm,
+        a_kernel.signature,
+    )
+    low_sn_a = ir.SubnetSpec(
+        name="low_a",
+        model_name=PROBE_NAME,
+        model_id=a_kernel.model_id,
+        n_nodes=NNODES,
+        n_modes=1,
+        dt=DT,
+        integrator=ir.IntegratorKind.Euler,
+        params=a._net_spec.subnets[0].params,
+        voi_specs=[ir.VoiTerm(ir.VoiOp.Select, 0, 0), ir.VoiTerm(ir.VoiOp.Select, 1, 0)],
+        custom_kernel=low_handle_a,
+    )
+    low_cnet_a = ir.compile_network(ir.NetworkSpec(subnets=[low_sn_a]))
+    low_runner_a = ir.IrRunner(low_cnet_a, ir.plan_monitors(low_cnet_a, []))
 
-        if width == 1:
-            backend.clear_cache()  # deleting artifacts must not unload live pointers
+    b = compile_model(1)
+    b_csn = b._compiled_net.subnets[0]
+    b_kernel = b_csn.custom_kernel
+    assert b_kernel is not None
+    b_lib_path = next(k for k in cphb._GEN_LIB.keys() if k != a_lib_path)
+    b_entry = cphb._GEN_LIB[b_lib_path]
 
-        # Existing A and B remain live while later analyses and runs alternate.
-        for compiled, slope in ((a, 2.0), (b, -3.0), (again, 2.0),
-                                (b, -3.0), (a, 2.0)):
-            output = np.asarray(compiled.run(NSTEP)[0][1])
-            expected = np.arange(1, NSTEP + 1) * DT * slope
-            np.testing.assert_allclose(output[:, 0, :, :],
-                                       np.broadcast_to(expected[:, None, None],
-                                                       output[:, 0, :, :].shape),
-                                       rtol=2e-6, atol=1e-7)
-            np.testing.assert_array_equal(output[:, 1], 0.0)
-    finally:
-        cph_pkg.enable_generic_dfuns(0)
+    again = compile_model(0)
+    again_kernel = again._compiled_net.subnets[0].custom_kernel
+    assert again_kernel is not None
+    assert again_kernel.fingerprint == a_kernel.fingerprint
+    assert a_kernel.fingerprint != b_kernel.fingerprint
+    assert a_kernel.model_id == b_kernel.model_id  # intentionally overlapping dispatch ids
+    assert a_entry.ids == b_entry.ids
+    assert a_entry.metadata[PROBE_NAME]["parm_names"] != b_entry.metadata[PROBE_NAME]["parm_names"]
+    assert len(compilations) == 2
+    assert len(cphb._GEN_LIB) == 2
+    assert len(list(isolated_backend.rglob("models_gen.so"))) == 2
+
+    # Loading B and then A again did not change the low-level A runner.
+    low_runner_a.run(1)
+    np.testing.assert_allclose(np.asarray(low_runner_a.state(0))[0],
+                               2.0 * DT, rtol=1e-6)
+    # Direct low-level CustomDfunHandle.load on B runs B's kernel independently.
+    low_handle_b = ir.CustomDfunHandle.load(
+        b_lib_path,
+        "cph_generic_dfun",
+        PROBE_NAME,
+        b_kernel.model_id,
+        b_kernel.n_svar,
+        b_kernel.n_cvar,
+        b_kernel.n_parm,
+        b_kernel.signature,
+    )
+    low_sn_b = ir.SubnetSpec(
+        name="low_b",
+        model_name=PROBE_NAME,
+        model_id=b_kernel.model_id,
+        n_nodes=NNODES,
+        n_modes=1,
+        dt=DT,
+        integrator=ir.IntegratorKind.Euler,
+        params=b._net_spec.subnets[0].params,
+        voi_specs=[ir.VoiTerm(ir.VoiOp.Select, 0, 0), ir.VoiTerm(ir.VoiOp.Select, 1, 0)],
+        custom_kernel=low_handle_b,
+    )
+    low_cnet_b = ir.compile_network(ir.NetworkSpec(subnets=[low_sn_b]))
+    low_runner_b = ir.IrRunner(low_cnet_b, ir.plan_monitors(low_cnet_b, []))
+    low_runner_b.run(1)
+    np.testing.assert_allclose(np.asarray(low_runner_b.state(0))[0],
+                               -3.0 * DT, rtol=1e-6)
+
+    if width == 1:
+        backend.clear_cache()  # deleting artifacts must not unload live handles
+
+    # Existing A and B remain live while later runs alternate.
+    for compiled, slope in ((a, 2.0), (b, -3.0), (again, 2.0),
+                            (b, -3.0), (a, 2.0)):
+        output = np.asarray(compiled.run(NSTEP)[0][1])
+        expected = np.arange(1, NSTEP + 1) * DT * slope
+        np.testing.assert_allclose(output[:, 0, :, :],
+                                   np.broadcast_to(expected[:, None, None],
+                                                   output[:, 0, :, :].shape),
+                                   rtol=2e-6, atol=1e-7)
+        np.testing.assert_array_equal(output[:, 1], 0.0)
 
 
 @_SKIP_WASM_RUNTIME_COMPILE
@@ -1466,6 +1518,7 @@ def test_generate_lib_content_identity_and_failed_publication(isolated_backend,
     assert second[1][PROBE_NAME] == 201
     assert not list(isolated_backend.rglob("*.partial.so"))
 
+
 @_SKIP_WASM_RUNTIME_COMPILE
 def test_runtime_library_clear_cache_regenerates_live_bindings(
         isolated_backend, monkeypatch, probe_class):
@@ -1475,16 +1528,21 @@ def test_runtime_library_clear_cache_regenerates_live_bindings(
     monkeypatch.setattr(dfungen, "collect_models", lambda: {PROBE_NAME: model})
     backend = CppHybridBackend()
     before = backend.compile(_network([model]))
-    entry = before._analysis.subnets[0].runtime_library
+    before_kernel = before._compiled_net.subnets[0].custom_kernel
+    assert before_kernel is not None
     artifacts = list(isolated_backend.rglob("models_gen.so"))
     assert len(artifacts) == 1
+    before_entry = cphb._GEN_LIB[str(artifacts[0])]
     backend.clear_cache()
     assert not artifacts[0].exists()
     after = backend.compile(_network([model]))
     regenerated = list(isolated_backend.rglob("models_gen.so"))
     assert len(regenerated) == 1 and regenerated[0] != artifacts[0]
-    new_entry = after._analysis.subnets[0].runtime_library
-    assert new_entry is not entry and new_entry.ids == entry.ids
+    after_entry = cphb._GEN_LIB[str(regenerated[0])]
+    after_kernel = after._compiled_net.subnets[0].custom_kernel
+    assert after_kernel is not None
+    assert after_entry is not before_entry and after_entry.ids == before_entry.ids
+    assert after_kernel.model_id == before_kernel.model_id
     np.testing.assert_array_equal(before.run(NSTEP)[0][1], after.run(NSTEP)[0][1])
 
 
@@ -1498,6 +1556,7 @@ def test_runtime_library_overlapping_ids_execute_in_native_threads(
     from concurrent.futures import ThreadPoolExecutor
     from tvb.basic.neotraits.api import Final, List
 
+    ir = _cpp_hybrid.ir
     a_class = type(PROBE_NAME, (probe_class,), {
         "state_variable_dfuns": Final(default={"x": "a / tau", "y": "0.0"}),
     })
@@ -1517,28 +1576,37 @@ def test_runtime_library_overlapping_ids_execute_in_native_threads(
         return backend.compile(_network([models[index]]))
 
     a, b = compile_model(0), compile_model(1)
-    ea, eb = (s._analysis.subnets[0].runtime_library for s in (a, b))
-    assert ea is not eb and ea.ids == eb.ids
+    ka, kb = (s._compiled_net.subnets[0].custom_kernel for s in (a, b))
+    assert ka is not None and kb is not None
+    assert ka.model_id == kb.model_id
+    assert ka.fingerprint != kb.fingerprint
     # Sequential references check each full native simulation, not just entry IDs.
     steps = 2000000
-    refs = [compile_model(i) for i in range(2)]
-    for sim in refs:
-        sim._sim.run(steps, need_tavg=False, need_ctavg=False)
-    expected = [np.array(sim._sim.get_subnet_state(0), copy=True) for sim in refs]
+    refs = [
+        ir.IrRunner(c._compiled_net, ir.plan_monitors(c._compiled_net, []))
+        for c in (compile_model(0), compile_model(1))
+    ]
+    for runner in refs:
+        runner.run(steps)
+    expected = [np.array(runner.state(0), copy=True) for runner in refs]
     assert not np.array_equal(expected[0], expected[1])
 
+    runners = [
+        ir.IrRunner(c._compiled_net, ir.plan_monitors(c._compiled_net, []))
+        for c in (a, b)
+    ]
     barrier = threading.Barrier(3)
     tids = [None, None]
     finished = [threading.Event(), threading.Event()]
 
-    def run(index, sim):
+    def run(index, runner):
         tids[index] = threading.get_native_id()
         barrier.wait(timeout=30)
         try:
-            sim._sim.run(steps, need_tavg=False, need_ctavg=False)
+            runner.run(steps)
         finally:
             finished[index].set()
-        return np.array(sim._sim.get_subnet_state(0), copy=True)
+        return np.array(runner.state(0), copy=True)
 
     def ticks(tid):
         # Fields 14 and 15 are user and system CPU ticks for this thread.
@@ -1546,7 +1614,7 @@ def test_runtime_library_overlapping_ids_execute_in_native_threads(
         return int(stat[11]) + int(stat[12])
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(run, i, sim) for i, sim in enumerate((a, b))]
+        futures = [pool.submit(run, i, r) for i, r in enumerate(runners)]
         barrier.wait(timeout=30)
         observed = False
         deadline = time.monotonic() + 30

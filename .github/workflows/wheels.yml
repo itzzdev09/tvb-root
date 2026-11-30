@@ -11,7 +11,7 @@ on:
       - published
 
 # The nanobind C++ hybrid-simulator extension
-# (tvb/simulator/backend/cpp_hybrid/_core.cpp) is built as part of the
+# (tvb/simulator/backend/cpp_hybrid/cpp/nb_ir.cpp) is built as part of the
 # tvb-library package itself (see tvb_library/CMakeLists.txt +
 # tvb_library/pyproject.toml, scikit-build-core). Every wheel/sdist below
 # therefore contains the compiled `_cpp_hybrid` extension.

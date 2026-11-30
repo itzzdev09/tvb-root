@@ -93,23 +93,24 @@ def _assert_streams(streams, expected):
 
 
 def _trace_native_runs(cpp, monkeypatch):
-    real_sim, calls = cpp.Sim, []
+    ir = cpp._cpp_hybrid.ir
+    orig_plan = cpp.CompiledCppSim._plan_run
+    orig_run = cpp.CompiledCppSim._run_ir_runner
+    calls = []
 
-    class TracedSim:
-        def __init__(self, width):
-            self.sim = real_sim(width)
+    def spy_plan(self, **kwargs):
+        plan_info = orig_plan(self, **kwargs)
+        for sp in plan_info["ir_specs"]:
+            if sp.scope == ir.MonitorScope.Global:
+                pytest.fail("local Recorder streams must use MonitorScope.Local, not Global")
+        return plan_info
 
-        def __getattr__(self, name):
-            return getattr(self.sim, name)
+    def spy_run(self, runner, compiled_net, nstep, rng_mode, **kwargs):
+        calls.append(int(nstep))
+        return orig_run(self, runner, compiled_net, nstep, rng_mode, **kwargs)
 
-        def run(self, nstep, *args, **kwargs):
-            calls.append(nstep)
-            return self.sim.run(nstep, *args, **kwargs)
-
-        def take_global_monitor_outputs(self):
-            pytest.fail("local Recorder streams must be delivered in the packed native result")
-
-    monkeypatch.setattr(cpp, "Sim", TracedSim)
+    monkeypatch.setattr(cpp.CompiledCppSim, "_plan_run", spy_plan)
+    monkeypatch.setattr(cpp.CompiledCppSim, "_run_ir_runner", spy_run)
     return calls
 
 
@@ -120,7 +121,7 @@ def test_recorder_windows_post_update_values_through_native_dispatch(cpp, monkey
     _, streams = be.run_network(_network(stochastic=mode != "deterministic"), 11, chunk_size=7,
                                 initial_states=INITIAL, subnet_monitors=_specs(points=True),
                                 rng_mode="philox" if mode == "philox" else "numpy")
-    assert calls == ([7, 4] if mode == "numpy" else [11])
+    assert calls == [11]
     for i, name in enumerate(NAMES):
         _assert_streams(streams[name], _oracle(i, 11, points=True))
     np.testing.assert_array_equal(streams["fast"][0][0], [0.1875, 0.5625, 0.9375])
@@ -132,32 +133,35 @@ def test_recorder_windows_release_only_on_closing_master_ticks(cpp):
     _, first = cc.run(1, initial_states=INITIAL, subnet_monitors=_specs())
     for i, name in enumerate(NAMES):
         _assert_streams(first[name], _oracle(i, 1))
+    runner = cc._last_runner
     releases = [[], []]
     for tick in range(2, 12):
-        packed = cc._sim.run(1, 1, None, None, need_tavg=False, need_ctavg=False)
+        streams = runner.run(1)
         for i in range(2):
-            # Each subnet packs two chunk outputs then three (time,data) pairs.
-            start = i * 8 + 2
-            local = list(zip(packed[start:start + 6:2], packed[start + 1:start + 6:2]))
+            local = streams[i * 3:(i + 1) * 3]
             _assert_streams(local, _oracle(i, tick, start=tick - 1))
             if local[0][0].size:
                 releases[i].append(tick)
     assert releases == [[3, 6, 9], [4, 8]]
-    assert [[s["accum_count"] for s in local] for local in cc._sim.get_monitor_states()] == [[2] * 3, [1] * 3]
+    assert [
+        [runner.export_monitor_window_state(i * 3 + m).accum_count for m in range(3)]
+        for i in range(2)
+    ] == [[2] * 3, [1] * 3]
 
 
 @pytest.mark.parametrize("split,counts", [(7, (1, 1)), (1, (1, 0))])
 def test_recorder_windows_restore_on_fresh_compiled_sim(cpp, split, counts):
     be, net, specs = cpp.CppHybridBackend(), _network(), _specs(points=True)
-    _, snap, head = be.compile(net).run(split, chunk_size=7, initial_states=INITIAL,
-                                        subnet_monitors=specs, return_snapshot=True)
+    compiled = be.compile(net)
+    _, snap, head = compiled.run(split, chunk_size=7, initial_states=INITIAL,
+                                 subnet_monitors=specs, return_snapshot=True)
     assert snap["step"] == split
+    assert snap["monitor_sig"]["has_strict_local"] is True
+    runner = compiled._last_runner
     for i, (k, count) in enumerate(zip(CADENCE, counts)):
-        windows = snap["kmon_states"][i][:3]
-        assert [(s["m_step"], s["run_start"], s["accum_count"]) for s in windows] == [(split // k, 0, count)] * 3
-        assert all(s["local_window_phase"] == split % k for s in windows)
-        # Restore uses identity rather than checkpoint list position.
-        snap["kmon_states"][i].reverse()
+        off = i * 6  # 3 windows + 3 point monitors per subnet
+        states = [runner.export_monitor_window_state(off + m) for m in range(3)]
+        assert [(int(s.m_step), int(s.accum_count)) for s in states] == [(split // k, count)] * 3
     _, tail = be.compile(net).resume(snap, 11 - split, chunk_size=3, subnet_monitors=specs)
     for i, name in enumerate(NAMES):
         _assert_streams(head[name], _oracle(i, split, points=True))
@@ -183,16 +187,16 @@ def test_recorder_windows_same_slot_rebuild_origin_and_one_tick_midpoints(cpp):
         assert streams[name][0][0][0] == master_dt * CADENCE[i] / 2
 
 
-@pytest.mark.parametrize("change", ["period", "voi", "weights", "source", "node-order", "missing",
-                                    "duplicates", "point-instead", "historical",
-                                    "phase", "count", "origin", "nan", "extent", "rank", "extra-subnet",
-                                    "missing-container"])
+@pytest.mark.parametrize("change", [
+    "period", "voi", "weights", "source", "node-order", "missing-monitor",
+    "extra-monitor", "point-instead", "corrupt-ckpt", "truncated-ckpt",
+    "wrong-plan-ckpt", "missing-ckpt", "step-mismatch",
+])
 def test_recorder_window_resume_requires_exact_valid_window_set(cpp, monkeypatch, change):
     calls = _trace_native_runs(cpp, monkeypatch)
     be, net, specs = cpp.CppHybridBackend(), _network(), _specs()
     _, snap, _ = be.compile(net).run(7, initial_states=INITIAL, subnet_monitors=specs, return_snapshot=True)
     calls.clear()
-    slow = snap["kmon_states"][1]
     if change == "period":
         specs["slow"][0].period += 2 * DT
     elif change == "voi":
@@ -203,31 +207,29 @@ def test_recorder_window_resume_requires_exact_valid_window_set(cpp, monkeypatch
         net = _network(slow_voi_order=("V", "W"))
     elif change == "node-order":
         net = _network(slow_nodes=(3, 4, 5))
-    elif change == "missing":
-        slow.pop()
-    elif change == "duplicates":
-        slow.append(deepcopy(slow[-1]))
+    elif change == "missing-monitor":
+        specs["slow"].pop()
+    elif change == "extra-monitor":
+        specs["slow"].append(monitors.Raw())
     elif change == "point-instead":
         specs["slow"][0] = monitors.Raw()
-    elif change == "historical":
-        del slow[0]["local_window_config"]
-    elif change == "phase":
-        slow[-1]["m_step"] += 2
-    elif change == "count":
-        slow[-1]["accum_count"] = 0
-    elif change == "origin":
-        slow[-1]["run_start"] = 2
-    elif change == "nan":
-        slow[-1]["accum"][0] = np.nan
-    elif change == "extent":
-        slow[-1]["accum"] = slow[-1]["accum"][1:]
-    elif change == "rank":
-        slow[-1]["accum"] = slow[-1]["accum"][None, :]
-    elif change == "extra-subnet":
-        snap["kmon_states"].append(deepcopy(slow))
-    elif change == "missing-container":
-        del snap["kmon_states"]
-    with pytest.raises((ValueError, RuntimeError), match="Recorder complete window"):
+    elif change == "corrupt-ckpt":
+        raw = bytearray(snap["ir_checkpoint"])
+        raw[-1] ^= 0xFF
+        snap["ir_checkpoint"] = bytes(raw)
+    elif change == "truncated-ckpt":
+        snap["ir_checkpoint"] = snap["ir_checkpoint"][:-12]
+    elif change == "wrong-plan-ckpt":
+        _, other_snap, _ = be.compile(net).run(
+            7, initial_states=INITIAL, subnet_monitors={"fast": specs["fast"]}, return_snapshot=True,
+        )
+        snap["ir_checkpoint"] = other_snap["ir_checkpoint"]
+        calls.clear()
+    elif change == "missing-ckpt":
+        del snap["ir_checkpoint"]
+    elif change == "step-mismatch":
+        snap["step"] = 6
+    with pytest.raises(ValueError, match="Incompatible snapshot|Corrupted snapshot|missing 'ir_checkpoint'|does not match checkpoint"):
         be.compile(net).resume(snap, 4, subnet_monitors=specs)
     assert calls == []
 
@@ -245,154 +247,80 @@ def test_slow_recorder_restore_checks_master_phase_before_first_update(cpp, monk
 
 
 def test_recorder_window_native_restore_validates_all_before_commit(cpp):
-    sim = cpp.CppHybridBackend().compile(_network())
+    ir = cpp._cpp_hybrid.ir
+    be = cpp.CppHybridBackend()
+    sim = be.compile(_network())
     sim.run(8, initial_states=INITIAL, subnet_monitors=_specs())
-    state = sim._sim.get_monitor_states()
-    corrupted = deepcopy(state)
-    corrupted[0][0]["accum"][0] += 50  # valid nonempty buffer; must not commit it
-    corrupted[1][-1]["accum"][0] = 1  # a closed window must have a zero buffer
-    with pytest.raises(RuntimeError, match="invalid snapshot state or clock"):
-        sim._sim.set_monitor_states(corrupted)
-    np.testing.assert_equal(sim._sim.get_monitor_states(), state)
-    assert sim._sim.t_abs() == 8
+    runner = sim._last_runner
+    before_bytes = bytes(runner.snapshot().to_bytes())
+    # Mismatched plan_hash checkpoint and truncated bytes are rejected without mutating live runner.
+    _, other_snap, _ = be.compile(_network()).run(
+        8, initial_states=INITIAL, subnet_monitors={"fast": _specs()["fast"]}, return_snapshot=True,
+    )
+    with pytest.raises((ValueError, RuntimeError)):
+        runner.restore(ir.IrCheckpoint.from_bytes(other_snap["ir_checkpoint"]))
+    with pytest.raises((ValueError, RuntimeError)):
+        ir.IrCheckpoint.from_bytes(before_bytes[:-10])
+    assert bytes(runner.snapshot().to_bytes()) == before_bytes
+    assert runner.t_abs == 8
 
 
-@pytest.mark.parametrize("change,error", [
-    ("width", "incompatible sibling snapshot geometry"),
-    ("space", "incompatible sibling snapshot geometry"),
-    ("buffer", "incompatible sibling snapshot buffers"),
-    ("slot", "unmatched or ambiguous snapshot monitor"),
-    ("duplicate", "duplicate snapshot monitor"),
-    ("missing", "missing compatible snapshot monitor"),
-    pytest.param("missing-step", "invalid sibling snapshot counter: m_step", id="missing-step"),
-    pytest.param("float-step", "invalid sibling snapshot counter: m_step", id="float-step"),
-    pytest.param("bool-origin", "invalid sibling snapshot counter: run_start", id="bool-origin"),
-    pytest.param("late-origin", "incompatible sibling snapshot counter phase", id="late-origin"),
-])
-def test_recorder_window_native_restore_rejects_bad_legacy_sibling_without_committing(cpp, change, error):
+@pytest.mark.parametrize("bad_case", ["bad-index", "bad-accum-len", "negative-count", "count-ge-istep"])
+def test_recorder_window_native_state_setter_rejects_invalid_inputs_without_committing(cpp, bad_case):
     sim = cpp.CppHybridBackend().compile(_network())
     sim.run(7, initial_states=INITIAL, subnet_monitors=_specs(points=True))
-    state = sim._sim.get_monitor_states()
-    corrupted = deepcopy(state)
-    corrupted[0][0]["accum"][0] += 50  # valid open-window change
-    point = corrupted[0].pop(3)
-    point["m_step"] += 2  # valid legacy counter change, before the bad sibling
-    corrupted[0].insert(0, point)
-    slow = corrupted[1]
-    if change == "width":
-        slow[-1]["width"] += 1
-    elif change == "space":
-        slow[-1]["n_out_space"] += 1
-    elif change == "buffer":
-        slow[-1]["accum"] = np.zeros(1)  # point monitors have no accumulator
-    elif change == "slot":
-        slow[-1]["slot"] += 100  # the same-kind positional fallback must not run
-    elif change == "duplicate":
-        slow.append(deepcopy(slow[-1]))
-    elif change == "missing":
-        slow.pop()
-    elif change == "missing-step":
-        slow[-1].pop("m_step")
-    elif change == "float-step":
-        slow[-1]["m_step"] = float(slow[-1]["m_step"])
-    elif change == "bool-origin":
-        slow[-1]["run_start"] = False
-    elif change == "late-origin":
-        slow[-1]["run_start"] = slow[-1]["m_step"] + 1
-    with pytest.raises(RuntimeError, match=error):
-        sim._sim.set_monitor_states(corrupted)
-    np.testing.assert_equal(sim._sim.get_monitor_states(), state)
-    assert sim._sim.t_abs() == 7
+    runner = sim._last_runner
+    before_bytes = bytes(runner.snapshot().to_bytes())
+    valid_st = runner.export_monitor_window_state(0)
+    with pytest.raises((IndexError, ValueError, RuntimeError)):
+        if bad_case == "bad-index":
+            runner.set_monitor_window_state(99, valid_st)
+        elif bad_case == "bad-accum-len":
+            runner.set_monitor_window_state(0, np.zeros(1, dtype=np.float64), 1, int(valid_st.m_step))
+        elif bad_case == "negative-count":
+            runner.set_monitor_window_state(0, valid_st.accum, -1, int(valid_st.m_step))
+        else:
+            runner.set_monitor_window_state(0, valid_st.accum, 999, int(valid_st.m_step))
+    assert bytes(runner.snapshot().to_bytes()) == before_bytes
+    assert runner.t_abs == 7
 
 
-def test_recorder_window_native_restore_commits_reordered_mixed_set(cpp):
+def test_recorder_window_native_restore_roundtrips_window_state(cpp):
+    ir = cpp._cpp_hybrid.ir
     sim = cpp.CppHybridBackend().compile(_network())
     sim.run(7, initial_states=INITIAL, subnet_monitors=_specs(points=True))
-    expected = sim._sim.get_monitor_states()
-    expected[0][0]["accum"][0] += 50
-    expected[0][3]["m_step"] += 2
-    sim._sim.set_monitor_states([list(reversed(local)) for local in expected])
-    np.testing.assert_equal(sim._sim.get_monitor_states(), expected)
+    runner = sim._last_runner
+    ckpt_bytes = bytes(runner.snapshot().to_bytes())
+    runner.restore(ir.IrCheckpoint.from_bytes(ckpt_bytes))
+    assert bytes(runner.snapshot().to_bytes()) == ckpt_bytes
 
 
-@pytest.mark.parametrize("change", ["bool-version", "float-version", "nested-tuple", "nested-int",
-                                    "nested-float", "container-equality", "scalar-equality"])
-def test_recorder_window_native_restore_requires_builtin_config_schema(cpp, change):
-    sim = cpp.CppHybridBackend().compile(_network())
-    sim.run(7, initial_states=INITIAL, subnet_monitors=_specs())
-    state = sim._sim.get_monitor_states()
-    corrupted = deepcopy(state)
-    saved = corrupted[1][-1]
-    config = list(saved["local_window_config"])
-    comparisons = []
-
-    class EqualScalar(int):
-        def __eq__(self, other):
-            comparisons.append(other)
-            return True
-
-    class EqualContainer(tuple):
-        def __eq__(self, other):
-            comparisons.append(other)
-            return True
-
-    if change == "bool-version":
-        config[0] = True
-    elif change == "float-version":
-        config[0] = 1.0
-    elif change == "nested-tuple":
-        config[10][0] = list(config[10][0])  # an observation is a tuple
-    elif change == "nested-int":
-        config[9][0] = bool(config[9][0])  # the VOI index is an int
-    elif change == "nested-float":
-        config[-1][0] = np.float64(config[-1][0])  # weights are built-in floats
-    elif change == "scalar-equality":
-        config[9][0] = EqualScalar(config[9][0])
-    saved["local_window_config"] = EqualContainer(config) if change == "container-equality" else tuple(config)
-    with pytest.raises(RuntimeError, match="incompatible snapshot configuration"):
-        sim._sim.set_monitor_states(corrupted)
-    assert not comparisons
-    np.testing.assert_equal(sim._sim.get_monitor_states(), state)
-
-
-def test_recorder_window_rejects_live_observation_and_clock_changes(cpp):
-    sim = cpp.CppHybridBackend().compile(_network())
-    sim.run(7, initial_states=INITIAL, subnet_monitors=_specs())
-    before = sim._sim.get_monitor_states()
-    with pytest.raises(RuntimeError, match="detach before changing observed rows"):
-        sim._sim.set_voi(1, [0, 1])
-    np.testing.assert_equal(sim._sim.get_monitor_states(), before)
-    sim._sim.set_opts(0, DT / 2, 1)
-    with pytest.raises(RuntimeError, match="incompatible source or master clock"):
-        sim._sim.get_monitor_states()
-    with pytest.raises(RuntimeError, match="incompatible source or master clock"):
-        sim._sim.run(1, 1, None, None)
-    assert sim._sim.t_abs() == 7
-
-
-@pytest.mark.parametrize("overrides", [dict(cadence_K=1), dict(dt=DT), dict(master_dt=DT / 2)])
-def test_recorder_window_native_attachment_checks_actual_cadence_and_clock(cpp, overrides):
+@pytest.mark.parametrize("bad_spec", ["zero-period", "nan-period", "oob-subnet", "oob-voi", "bad-spatial"])
+def test_recorder_window_ir_planner_rejects_invalid_specs(cpp, bad_spec):
+    ir = cpp._cpp_hybrid.ir
     cc = cpp.CppHybridBackend().compile(_network())
-    spec = cc._recorder_window_spec(cc._analysis.subnets[1], 0, _specs()["slow"][0])
-    with pytest.raises(RuntimeError, match="incompatible source or master clock"):
-        cc._sim.set_monitors(1, [dict(spec, **overrides)])
-
-
-def test_recorder_window_native_checked_master_tick_range(cpp):
-    cc = cpp.CppHybridBackend().compile(_network())
-    cc.run(3, initial_states=INITIAL, subnet_monitors=_specs(periods=(1, 1)))
-    states = cc._sim.get_monitor_states()
-    tick = (1 << 64) - 2
-    cc._sim.set_t_abs(tick)
-    for k, entries in zip(CADENCE, states):
-        for state in entries:
-            state["m_step"] = tick // k
-            state["local_window_phase"] = tick % k
-    cc._sim.set_monitor_states(states)
-    with pytest.raises(RuntimeError, match="run exceeds tick range"):
-        cc._sim.run(2, 1, None, None)
-    assert cc._sim.t_abs() == tick
-    np.testing.assert_equal(cc._sim.get_monitor_states(), states)
+    sp = ir.MonitorSpec(
+        kind=ir.MonitorKind.SpatialAverage if bad_spec == "bad-spatial" else ir.MonitorKind.TemporalAverage,
+        scope=ir.MonitorScope.Local,
+        subnet_idx=1,
+        period=2 * (CADENCE[1] * DT),
+        voi_indices=[1, 0],
+        sample_mode=ir.SampleMode.WindowAverage,
+    )
+    if bad_spec == "zero-period":
+        sp.period = 0.0
+    elif bad_spec == "nan-period":
+        sp.period = float("nan")
+    elif bad_spec == "oob-subnet":
+        sp.subnet_idx = 5
+    elif bad_spec == "oob-voi":
+        sp.voi_indices = [5]
+    elif bad_spec == "bad-spatial":
+        sp.spatial_rows = 2
+        sp.spatial_cols = 2  # subnet 1 has 3 nodes
+        sp.spatial_mean = np.ones(4, dtype=np.float32)
+    with pytest.raises((IndexError, ValueError)):
+        ir.plan_monitors(cc._compiled_net, [sp])
 
 
 @pytest.mark.parametrize("change,message", [("period", "commensurate with source dt"),
@@ -427,16 +355,17 @@ def test_recorder_strict_restore_continues_legacy_ctavg(cpp, period, midpoint):
                 if midpoint else monitors.AfferentCoupling())
     requested = {slow.name: [monitors.TemporalAverage(period=2 * source_dt), coupling]}
     split, stop = 7, 13
-    _, snap, head = be.compile(net).run(split, initial_states=INITIAL, subnet_monitors=requested,
-                                        return_snapshot=True)
-    window, state = snap["kmon_states"][1]
-    assert window["accum_count"] == 1 and "local_window_config" in window
-    assert state["kind"] == 5 and "local_window_config" not in state
-    assert (state["m_step"], state["run_start"], state["accum_count"]) == (3, 0, 3 % period)
+    compiled = be.compile(net)
+    _, snap, head = compiled.run(split, initial_states=INITIAL, subnet_monitors=requested,
+                                 return_snapshot=True)
+    assert snap["step"] == split and snap["monitor_sig"]["has_strict_local"] is True
+    runner = compiled._last_runner
+    assert runner.export_monitor_window_state(0).accum_count == 1
     if period > 1:
-        np.testing.assert_array_equal(state["accum"], 3 * source_dt * spatial)
+        ctavg_st = runner.export_monitor_window_state(1)
+        assert int(ctavg_st.m_step) == 3 and int(ctavg_st.accum_count) == 3 % period
+        np.testing.assert_array_equal(ctavg_st.accum, 3 * source_dt * spatial)
 
-    snap["kmon_states"][1].reverse()
     _, tail = be.compile(net).resume(snap, stop - split, subnet_monitors=requested)
     _, whole = be.compile(net).run(stop, initial_states=INITIAL, subnet_monitors=requested)
     for (tail_t, tail_x), (head_t, _), (whole_t, whole_x) in zip(
@@ -456,11 +385,10 @@ def test_recorder_legacy_coupling_average_and_neural_only_resume_are_unchanged(c
     monitors_by_name = {"slow": [monitors.AfferentCouplingTemporalAverage(period=3 * DT)]}
     _, snap, streams = be.compile(net).run(7, initial_states=INITIAL, return_snapshot=True,
                                          subnet_monitors=monitors_by_name)
-    [state] = snap["kmon_states"][1]
-    assert state["kind"] == 5 and "local_window_config" not in state
+    assert snap["monitor_sig"]["has_strict_local"] is False
     assert streams["slow"][0][0].size == 1  # legacy period is rounded
     _, tail = be.compile(net).resume(snap, 4, return_snapshot=True)
-    assert tail["step"] == 11 and tail["kmon_states"] == [[], []]
+    assert tail["step"] == 11 and tail["monitor_sig"]["has_strict_local"] is False
 
 
 def test_facade_recorder_windows_replace_buffers_and_collect_in_one_pass(cpp, monkeypatch):
@@ -506,14 +434,13 @@ def test_recorder_windows_allow_neural_only_resume_and_clear_kmon_states(cpp, ki
     _, snap, _ = be.compile(net).run(
         7, initial_states=INITIAL, subnet_monitors=specs, return_snapshot=True,
     )
-    assert any("local_window_config" in s for per_sn in snap["kmon_states"] for s in per_sn)
+    assert snap["monitor_sig"]["has_strict_local"] is True
 
     res_out, res_snap = be.compile(net).resume(snap, 4, return_snapshot=True)
     full_out, full_snap = be.compile(net).run(11, initial_states=INITIAL, return_snapshot=True)
     assert res_snap["step"] == 11
-    assert res_snap["kmon_states"] == [[], []]
+    assert res_snap["monitor_sig"]["has_strict_local"] is False
     np.testing.assert_equal(res_snap["states"], full_snap["states"])
-    np.testing.assert_equal(res_snap["buffers"], full_snap["buffers"])
     # Neural continuation output matches resuming from a neural-only snapshot.
     _, neural_snap = be.compile(net).run(7, initial_states=INITIAL, return_snapshot=True)
     neural_res_out = be.compile(net).resume(neural_snap, 4)
@@ -542,13 +469,11 @@ def test_resume_preflight_failures_leave_reused_sim_untouched(cpp, failure, erro
 
     target = be.compile(net)
     target.run(5, initial_states=INITIAL, monitors=[bw], subnet_monitors=specs, rng_mode="philox")
-    states_before = [np.asarray(target._sim.get_subnet_state(i)).copy() for i in range(2)]
-    bufs_before = [np.asarray(target._sim.get_subnet_buf(i)).copy() for i in range(2)]
-    t_before = target._sim.t_abs()
-    kmon_before = deepcopy(target._sim.get_monitor_states())
-    kmon_global_before = deepcopy(target._sim.get_global_monitor_states())
-    cpp_rng_before = deepcopy(target._sim.get_rng_states())
-    py_rng_before = deepcopy(be._get_rng_states(target._analysis, target._network_set))
+    runner = target._last_runner
+    states_before = [np.asarray(runner.state(i)).copy() for i in range(2)]
+    hist_before = [np.asarray(runner.hist_ring(i)).copy() for i in range(2)]
+    t_before = runner.t_abs
+    ckpt_before = bytes(runner.snapshot().to_bytes())
 
     _, snap, _ = be.compile(net).run(
         7, initial_states=INITIAL, monitors=[bw], subnet_monitors=specs,
@@ -570,11 +495,9 @@ def test_resume_preflight_failures_leave_reused_sim_untouched(cpp, failure, erro
     with pytest.raises(error, match=match):
         target.resume(snap, nstep, **kwargs)
 
-    assert target._sim.t_abs() == t_before == 5
+    assert target._last_runner is runner
+    assert runner.t_abs == t_before == 5
+    assert bytes(runner.snapshot().to_bytes()) == ckpt_before
     for i in range(2):
-        np.testing.assert_array_equal(target._sim.get_subnet_state(i), states_before[i])
-        np.testing.assert_array_equal(target._sim.get_subnet_buf(i), bufs_before[i])
-    np.testing.assert_equal(target._sim.get_monitor_states(), kmon_before)
-    np.testing.assert_equal(target._sim.get_global_monitor_states(), kmon_global_before)
-    np.testing.assert_equal(target._sim.get_rng_states(), cpp_rng_before)
-    np.testing.assert_equal(be._get_rng_states(target._analysis, target._network_set), py_rng_before)
+        np.testing.assert_array_equal(runner.state(i), states_before[i])
+        np.testing.assert_array_equal(runner.hist_ring(i), hist_before[i])

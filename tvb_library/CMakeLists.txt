@@ -123,7 +123,6 @@ if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
   nanobind_add_module(
     _cpp_hybrid
     NB_STATIC NOMINSIZE
-    tvb/simulator/backend/cpp_hybrid/_core.cpp
     tvb/simulator/backend/cpp_hybrid/cpp/nb_ir.cpp
   )
 
@@ -167,14 +166,13 @@ else()
     nanobind_add_module(
       _cpp_hybrid
       STABLE_ABI NB_STATIC LTO NOMINSIZE
-      tvb/simulator/backend/cpp_hybrid/_core.cpp
       tvb/simulator/backend/cpp_hybrid/cpp/nb_ir.cpp
     )
 
     # Float-exactness parity with the reference backends: keep fast-math OFF
     # and FP contraction OFF. -march=native is gated by TVB_CPP_NATIVE_ARCH
     # (ON for local editable builds, OFF for portable wheel/CI builds).
-    # On portable x86_64 builds, _core.cpp stays at universal x86-64 baseline
+    # On portable x86_64 builds, cpp/nb_ir.cpp stays at universal x86-64 baseline
     # (SSE2) while SSE4.2 and AVX2 kernel TUs compile with -fno-lto and are
     # selected at runtime via CPUID.
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -521,12 +519,10 @@ set(_tvb_cph_headers)
 foreach(_cph_hdr
   tvb/simulator/backend/cpp_hybrid/cph_abi.hpp
   tvb/simulator/backend/cpp_hybrid/cph_isa_probe.hpp
-  tvb/simulator/backend/cpp_hybrid/cph_monitors.hpp
   tvb/simulator/backend/cpp_hybrid/cph_balloon_windkessel.hpp
   tvb/simulator/backend/cpp_hybrid/cph_coupling.hpp
   tvb/simulator/backend/cpp_hybrid/cph_dfuns.hpp
   tvb/simulator/backend/cpp_hybrid/cph_handwritten_dfuns.inc
-  tvb/simulator/backend/cpp_hybrid/cph_monitor_bindings.hpp
   tvb/simulator/backend/cpp_hybrid/cph_stim.hpp
   tvb/simulator/backend/cpp_hybrid/cph_rng.hpp
   tvb/simulator/backend/cpp_hybrid/cph_features.hpp
@@ -548,7 +544,6 @@ endforeach()
 if(_tvb_cph_headers)
   target_sources(_cpp_hybrid PRIVATE ${_tvb_cph_headers})
   set_source_files_properties(
-    tvb/simulator/backend/cpp_hybrid/_core.cpp
     tvb/simulator/backend/cpp_hybrid/cpp/nb_ir.cpp
     PROPERTIES OBJECT_DEPENDS "${_tvb_cph_headers}"
   )
@@ -574,7 +569,6 @@ if(_tvb_have_gen_models)
   )
   set_property(
     SOURCE
-      tvb/simulator/backend/cpp_hybrid/_core.cpp
       tvb/simulator/backend/cpp_hybrid/cpp/nb_ir.cpp
     APPEND PROPERTY OBJECT_DEPENDS "${_tvb_gen_kernels}"
   )

@@ -77,45 +77,50 @@ def _unpack_global(streams):
 
 
 @pytest.mark.parametrize("cadence", [(1, 1), (1, 3)], ids=["co-clock", "mixed-rate"])
-@pytest.mark.parametrize("stochastic", [False, True], ids=["one-native-call", "numpy-chunks"])
+@pytest.mark.parametrize("stochastic", [False, True], ids=["one-native-call", "numpy-native"])
 def test_gathered_global_windows_chunking_and_no_tail(cpp, monkeypatch, stochastic, cadence):
-    real_sim, calls = cpp.Sim, []
+    orig_plan = cpp.CompiledCppSim._plan_run
+    orig_run = cpp.CompiledCppSim._run_ir_runner
+    calls, plans = [], []
 
-    class TracedSim:
-        def __init__(self, width):
-            self.sim = real_sim(width)
+    def spy_plan(self, **kwargs):
+        plan_info = orig_plan(self, **kwargs)
+        plans.append(plan_info)
+        return plan_info
 
-        def __getattr__(self, name):
-            return getattr(self.sim, name)
+    def spy_run(self, runner, compiled_net, nstep, rng_mode, **kwargs):
+        calls.append(int(nstep))
+        plan_info = plans[-1]
+        assert not plan_info["need_raw"] and not plan_info["need_ctavg"]
+        assert plan_info["py_global_indices"] == set()
+        return orig_run(self, runner, compiled_net, nstep, rng_mode, **kwargs)
 
-        def run(self, nstep, *args, **kwargs):
-            calls.append(nstep)
-            assert not kwargs["need_tavg"] and not kwargs["need_ctavg"]
-            return self.sim.run(nstep, *args, **kwargs)
-
-    monkeypatch.setattr(cpp, "Sim", TracedSim)
+    monkeypatch.setattr(cpp.CompiledCppSim, "_plan_run", spy_plan)
+    monkeypatch.setattr(cpp.CompiledCppSim, "_run_ir_runner", spy_run)
     compiled = cpp.CppHybridBackend().compile(_network(stochastic=stochastic, cadence=cadence))
     actual, checkpoint = compiled.run(11, chunk_size=7, monitors=_windows(), initial_states=INITIAL,
                                       return_snapshot=True)
-    assert calls == ([7, 4] if stochastic else [11])
+    assert calls == [11]
     expected = _oracle(11) if cadence == (1, 1) else _mixed_rate_oracle(11)
     _assert_streams(_unpack_global(actual), expected)
-    assert [state["accum_count"] for state in checkpoint["kmon_global_states"]] == [3] * 3
+    assert checkpoint["step"] == 11
+    assert checkpoint["monitor_sig"]["has_strict_global"] is True
+    assert [compiled._last_runner.export_monitor_window_state(mi).accum_count for mi in range(3)] == [3] * 3
 
 
 def test_coclock_global_windows_release_at_boundaries_not_midpoints(cpp):
     compiled = cpp.CppHybridBackend().compile(_network())
     first = compiled.run(1, monitors=_windows(), initial_states=INITIAL)
     _assert_streams(_unpack_global(first), _oracle(1))  # includes shaped empty data
+    runner = compiled._last_runner
     releases = []
     for tick in range(2, 12):
-        compiled._sim.run(1, 1, None, None, need_tavg=False, need_ctavg=False)
-        outputs = compiled._sim.take_global_monitor_outputs()
+        outputs = runner.run(1)
         _assert_streams(outputs, _oracle(tick, start=tick - 1))
         if outputs[0][0].size:
             releases.append(tick)
     assert releases == [4, 8]
-    assert [state["accum_count"] for state in compiled._sim.get_global_monitor_states()] == [3] * 3
+    assert [runner.export_monitor_window_state(mi).accum_count for mi in range(3)] == [3] * 3
 
 
 def test_coclock_global_windows_public_points_and_local_recorder(cpp):
@@ -139,14 +144,14 @@ def test_coclock_global_windows_checked_resume_and_fresh_reset(cpp):
     compiled = be.compile(_network())
     first, snapshot = compiled.run(7, monitors=_windows(), initial_states=INITIAL, return_snapshot=True)
     _assert_streams(_unpack_global(first), _oracle(7))
-    states = snapshot["kmon_global_states"]
-    assert all("coclock_window_config" in state for state in states)
-    assert [state["accum_count"] for state in states] == [3] * 3
+    assert snapshot["step"] == 7
+    assert snapshot["monitor_sig"]["has_strict_global"] is True
+    assert [compiled._last_runner.export_monitor_window_state(mi).accum_count for mi in range(3)] == [3] * 3
 
     last = be.compile(_network()).resume(snapshot, 4, monitors=_windows())
     _assert_streams(_unpack_global(last), _oracle(11, start=7))
     _, neural = be.compile(_network()).resume(snapshot, 4, return_snapshot=True)
-    assert neural["step"] == 11 and neural["kmon_global_states"] == []
+    assert neural["step"] == 11 and neural["monitor_sig"]["has_strict_global"] is False
     for i, state in enumerate(neural["states"]):
         np.testing.assert_allclose(state, _post_update(i, 11), rtol=0, atol=1e-6)
 
@@ -178,32 +183,29 @@ def _mixed_oracle(stop, *, start=0, gain=PROJECTION_GAIN):
 
 
 def test_coclock_global_projection_rearms_changed_gain_and_resumes_open_window(cpp):
+    ir = cpp._cpp_hybrid.ir
     be = cpp.CppHybridBackend()
     compiled, requested = be.compile(_network()), _mixed_windows()
     first, snapshot = compiled.run(7, monitors=requested, initial_states=INITIAL, return_snapshot=True)
     _assert_streams(_unpack_global(first), _mixed_oracle(7))
-    window, projection = snapshot["kmon_global_states"]
-    assert window["accum_count"] == projection["accum_count"] == 3
+    runner = compiled._last_runner
+    assert runner.export_monitor_window_state(0).accum_count == 3
+    assert runner.export_monitor_projection_state(1).accum_count == 3
     assert set(snapshot["coclock_projection_identities"]) == {1}
     assert "bw_projection_identities" not in snapshot
 
-    native = compiled._sim
-    before = native.get_global_monitor_states()
-    for field, value, error in (
-        ("accum_count", None, "invalid sibling snapshot counter: accum_count"),
-        ("accum_count", 3.0, "invalid sibling snapshot counter: accum_count"),
-        ("run_start", False, "invalid sibling snapshot counter: run_start"),
-        ("accum_count", 2, "incompatible sibling snapshot counter phase"),
-    ):
-        candidate = native.get_global_monitor_states()
-        candidate[0]["accum"] += 1.0  # valid, but must not commit on sibling rejection
-        if value is None:
-            candidate[1].pop(field)
-        else:
-            candidate[1][field] = value
-        with pytest.raises(RuntimeError, match=f"global gathered complete window: {error}"):
-            native.set_global_monitor_states(candidate)
-        np.testing.assert_equal(native.get_global_monitor_states(), before)
+    # Transactional checkpoint validation on the live IrRunner: rejected restores
+    # (corrupt bytes or mismatched plan_hash) leave runner state untouched.
+    before_bytes = bytes(runner.snapshot().to_bytes())
+    with pytest.raises((ValueError, RuntimeError)):
+        ir.IrCheckpoint.from_bytes(before_bytes[:-8])
+    _, other_snap = be.compile(_network()).run(
+        7, monitors=[requested[0]], initial_states=INITIAL, return_snapshot=True,
+    )
+    with pytest.raises((ValueError, RuntimeError)):
+        runner.restore(ir.IrCheckpoint.from_bytes(other_snap["ir_checkpoint"]))
+    assert bytes(runner.snapshot().to_bytes()) == before_bytes
+    assert runner.t_abs == 7
 
     requested[1].gain *= -2
     fresh = compiled.run(11, monitors=requested, initial_states=INITIAL)
@@ -213,7 +215,7 @@ def test_coclock_global_projection_rearms_changed_gain_and_resumes_open_window(c
         _assert_streams(_unpack_global(continued), _mixed_oracle(11, start=7))
 
     _, neural = compiled.resume(snapshot, 4, return_snapshot=True)
-    assert neural["step"] == 11 and neural["kmon_global_states"] == []
+    assert neural["step"] == 11 and neural["monitor_sig"]["has_strict_global"] is False
     assert "coclock_projection_identities" not in neural
     for i, state in enumerate(neural["states"]):
         np.testing.assert_allclose(state, _post_update(i, 11), rtol=0, atol=1e-6)
@@ -233,8 +235,7 @@ def test_coclock_global_projection_companion_rejects_observation_noise(cpp, resu
             target.resume(snapshot, 4, monitors=requested)
         else:
             target.run(11, monitors=requested, initial_states=INITIAL)
-    assert target._sim.t_abs() == (7 if resuming else 0)
-    assert target._sim.get_global_monitor_states() == []
+    assert target._last_runner is None
 
 
 @pytest.mark.parametrize("change", ["gain", "reference", "period", "voi-order", "missing-sidecar", "mapping"])
@@ -259,14 +260,14 @@ def test_coclock_global_projection_rejects_changed_requested_resume(cpp, change)
         net = _network(maps=((0, 3), NODE_INDICES[1]))
 
     target = be.compile(net)
-    error, message = ((RuntimeError, "global gathered complete window: incompatible snapshot configuration")
-                      if change == "mapping" else
-                      (ValueError, "co-clock global complete windows resume requires matching Projection"))
-    with pytest.raises(error, match=message):
+    message = (
+        "Incompatible snapshot"
+        if change == "mapping"
+        else "co-clock global complete windows resume requires matching Projection"
+    )
+    with pytest.raises(ValueError, match=message):
         target.resume(snapshot, 4, monitors=requested)
-    assert target._sim.t_abs() == 7  # initialization, but no integration
-    if change != "mapping":
-        assert target._sim.get_global_monitor_states() == []  # no attachment/import on a fresh target
+    assert target._last_runner is None
 
 
 @pytest.mark.parametrize("change", ["mapping", "source-name", "source-order", "observed-order",
@@ -279,10 +280,8 @@ def test_coclock_global_windows_reject_changed_requested_resume(cpp, change):
         target = _network(maps=((0, 3), NODE_INDICES[1]))
     elif change == "source-name":
         target = _network(names=("other", "large"))
-        snapshot["buffers"]["other"] = snapshot["buffers"].pop("small")
     elif change == "source-order":
         target = NetworkSet(subnets=target.subnets[::-1]).configure()
-        snapshot["states"].reverse()
     elif change == "observed-order":
         target = _network(observed=(("V", "W"), ("V", "W")))
     elif change == "missing-mapping":
@@ -298,43 +297,44 @@ def test_coclock_global_windows_reject_changed_requested_resume(cpp, change):
     elif change == "point-only":
         requested = [monitors.Raw()]
     compiled = be.compile(target)
-    with pytest.raises(RuntimeError, match="global gathered complete window"):
+    with pytest.raises(ValueError, match="Incompatible snapshot"):
         compiled.resume(snapshot, 4, monitors=requested)
-    assert compiled._sim.t_abs() == 7  # no integration on a rejected request
+    assert compiled._last_runner is None
 
 
 @pytest.mark.parametrize("cadence", [(1, 1), (1, 3)], ids=["co-clock", "mixed-rate"])
-@pytest.mark.parametrize("change", ["missing", "duplicate", "legacy", "origin", "phase", "nonfinite", "cadence"])
+@pytest.mark.parametrize("change", ["missing-mon", "corrupt-bytes", "wrong-network", "bad-cadence"])
 def test_gathered_global_windows_native_restore_is_transactional(cpp, cadence, change):
-    compiled = cpp.CppHybridBackend().compile(_network(cadence=cadence))
+    ir = cpp._cpp_hybrid.ir
+    be = cpp.CppHybridBackend()
+    compiled = be.compile(_network(cadence=cadence))
     compiled.run(6, monitors=_windows(), initial_states=INITIAL)
-    sim = compiled._sim
-    sim.run(3, 1, None, None, need_tavg=False, need_ctavg=False)  # pending tick-8 release and one open row
-    before = sim.get_global_monitor_states()
-    candidate = sim.get_global_monitor_states()
-    candidate[0]["accum"] += 1.0  # valid but distinct earlier state; must not be committed
-    if change == "missing":
-        candidate.pop()
-    elif change == "duplicate":
-        candidate.append(candidate[-1])
-    elif change == "legacy":
-        candidate[-1].pop("coclock_window_config")
-    elif change == "origin":
-        candidate[-1]["run_start"] = 4  # same phase but not a compatible origin
-    elif change == "phase":
-        candidate[-1]["accum_count"] = 2
-    elif change == "nonfinite":
-        candidate[-1]["accum"][0] = np.nan
-    elif change == "cadence":
-        declared_sources = candidate[-1]["coclock_window_config"][6]
-        source = declared_sources[1]
-        declared_sources[1] = (*source[:3], source[3] + 1, *source[4:])
-    with pytest.raises(RuntimeError, match="global gathered complete window"):
-        sim.set_global_monitor_states(candidate)
-    for orig, current in zip(before, sim.get_global_monitor_states()):
-        np.testing.assert_array_equal(current["accum"], orig["accum"])
+    runner = compiled._last_runner
+    runner.advance(3)  # pending tick-8 release and one open row
+    before_accums = [runner.export_monitor_window_state(mi).accum.copy() for mi in range(3)]
+    before_bytes = bytes(runner.snapshot().to_bytes())
+
+    if change == "corrupt-bytes":
+        with pytest.raises((ValueError, RuntimeError)):
+            ir.IrCheckpoint.from_bytes(before_bytes[:-12])
+    else:
+        if change == "missing-mon":
+            alt_net, alt_mons = _network(cadence=cadence), _windows()[:-1]
+        elif change == "wrong-network":
+            alt_net, alt_mons = _network(cadence=cadence, maps=((0, 3), NODE_INDICES[1])), _windows()
+        else:
+            alt_cad = (1, 2) if cadence == (1, 3) else (1, 3)
+            alt_net, alt_mons = _network(cadence=alt_cad), _windows()
+        _, alt_snap = be.compile(alt_net).run(
+            9, monitors=alt_mons, initial_states=INITIAL, return_snapshot=True,
+        )
+        with pytest.raises((ValueError, RuntimeError)):
+            runner.restore(ir.IrCheckpoint.from_bytes(alt_snap["ir_checkpoint"]))
+
+    for mi, orig in enumerate(before_accums):
+        np.testing.assert_array_equal(runner.export_monitor_window_state(mi).accum, orig)
     expected = _oracle(9, start=6) if cadence == (1, 1) else _mixed_rate_oracle(9, start=6)
-    _assert_streams(sim.take_global_monitor_outputs(), expected)
+    _assert_streams(runner.drain(), expected)
 
 
 @pytest.mark.parametrize("maps", [((0, 0), (4, 1, 2)), ((3, 0), (4, 1, 7)),
@@ -343,24 +343,29 @@ def test_coclock_global_windows_reject_invalid_node_indices(cpp, maps):
     compiled = cpp.CppHybridBackend().compile(_network(maps=maps))
     with pytest.raises(ValueError, match="node_indices"):
         compiled.run(4, monitors=_windows(), initial_states=INITIAL)
-    assert compiled._sim.t_abs() == 0
+    assert compiled._last_runner is None
 
 
 def test_coclock_global_windows_check_native_source_and_narrowing(cpp):
+    ir = cpp._cpp_hybrid.ir
     compiled = cpp.CppHybridBackend().compile(_network())
-    gather = compiled._gathered_window_sources(DT)
-    sim = compiled._sim
-    window = dict(slot=0, kind=4, istep=4, dt=DT, complete_window=True)
-    with pytest.raises(RuntimeError, match="observed VOI"):
-        sim.set_global_monitors(gather, [dict(window, voi=np.array([2**32], dtype=np.int64))])
-    with pytest.raises(RuntimeError, match="node gather index"):
-        sim.set_global_monitors([dict(gather[0], node_indices=np.array([2**32 + 3, 0], dtype=np.int64)),
-                                 gather[1]], [window])
-    with pytest.raises(RuntimeError, match="common declared clock"):
-        sim.set_global_monitors([gather[0], dict(gather[1], source_dt=np.nextafter(DT, 1.0))], [window])
-    sim.set_global_monitors(gather, [window])
-    with pytest.raises(RuntimeError, match="detach before changing observed rows"):
-        sim.set_voi(1, [0, 1])
+    bad_voi = _windows()
+    bad_voi[0].variables_of_interest = np.array([2**32], dtype=np.int64)
+    with pytest.raises(ValueError, match="observed VOI"):
+        compiled.run(4, monitors=bad_voi, initial_states=INITIAL)
+    assert compiled._last_runner is None
+
+    # Direct IR monitor planner also enforces VOI bounds and period finiteness.
+    oob_spec = ir.MonitorSpec(
+        kind=ir.MonitorKind.TemporalAverage,
+        scope=ir.MonitorScope.Global,
+        subnet_idx=0,
+        period=4 * DT,
+        voi_indices=[5],
+        sample_mode=ir.SampleMode.WindowAverage,
+    )
+    with pytest.raises((IndexError, ValueError)):
+        ir.plan_monitors(compiled._compiled_net, [oob_spec])
 
 
 @pytest.mark.parametrize("cadence", [(1, 1), (1, 3)], ids=["co-clock", "mixed-rate"])
@@ -379,7 +384,7 @@ def test_gathered_global_windows_leave_other_routes_unstaged(cpp, cadence, profi
         else:
             requested = [monitors.SpatialAverage(period=4 * DT)]
     outputs, snapshot = be.compile(net).run(8, monitors=requested, initial_states=INITIAL, return_snapshot=True)
-    assert not any("coclock_window_config" in state for state in snapshot["kmon_global_states"])
+    assert snapshot["monitor_sig"]["has_strict_global"] is False
     assert len(outputs[0]) == (1 if profile == "unprepared-spatial" and cadence == (1, 1) else 2)
 
 
@@ -391,7 +396,7 @@ def test_coclock_global_windows_reject_noncommensurate_period_and_invalid_operat
     windows[-1].spatial_mean[0, 0] = np.nan
     with pytest.raises(ValueError, match="finite preconfigured spatial_mean"):
         compiled.run(4, monitors=windows, initial_states=INITIAL)
-    assert compiled._sim.t_abs() == 0
+    assert compiled._last_runner is None
 
 
 MIXED_CADENCE = (1, 3)
@@ -422,14 +427,17 @@ def test_mixed_rate_global_windows_checked_resume_and_rearm(cpp, split):
     windows = _windows(period=4 * dt0)
     first, snapshot = compiled.run(split, monitors=windows, initial_states=INITIAL, return_snapshot=True)
     _assert_streams(_unpack_global(first), _mixed_rate_oracle(split, cadence=cadence, dt0=dt0))
-    states = snapshot["kmon_global_states"]
-    assert [state["accum_count"] for state in states] == [split % 4] * 3
-    assert all([source[3] for source in state["coclock_window_config"][6]] == [3, 1] for state in states)
+    assert snapshot["step"] == split and snapshot["monitor_sig"]["has_strict_global"] is True
+    assert [compiled._last_runner.export_monitor_window_state(mi).accum_count for mi in range(3)] == [split % 4] * 3
+    assert [int(csn.K) for csn in compiled._compiled_net.subnets] == [3, 1]
 
     if split == 1:
         # No window was released, but the initial slow rows were already accumulated.
         rows = np.concatenate([INITIAL[0], _held_source(1, 1, cadence=cadence, dt0=dt0)], axis=1)
-        np.testing.assert_allclose(states[0]["accum"], rows[:, CANONICAL, :].ravel(), rtol=0, atol=2e-6)
+        np.testing.assert_allclose(
+            compiled._last_runner.export_monitor_window_state(0).accum,
+            rows[:, CANONICAL, :].ravel(), rtol=0, atol=2e-6,
+        )
 
     changed = _windows(period=dt0)
     changed[-1].spatial_mean = WEIGHTS[:, ::-1].copy()
@@ -451,10 +459,10 @@ def test_mixed_rate_global_windows_release_and_local_recorder_points(cpp):
     compiled = cpp.CppHybridBackend().compile(_network(cadence=MIXED_CADENCE))
     first = compiled.run(1, monitors=_windows(), initial_states=INITIAL)
     _assert_streams(_unpack_global(first), _mixed_rate_oracle(1))  # shaped empties
+    runner = compiled._last_runner
     release = []
     for tick in range(2, 12):
-        compiled._sim.run(1, 1, None, None, need_tavg=False, need_ctavg=False)
-        outputs = compiled._sim.take_global_monitor_outputs()
+        outputs = runner.run(1)
         _assert_streams(outputs, _mixed_rate_oracle(tick, start=tick - 1))
         if outputs[0][0].size:
             release.append(tick)
@@ -502,34 +510,26 @@ def test_mixed_rate_global_windows_reject_changed_resume_before_stepping(cpp, ch
     elif change == "weights":
         windows[-1].spatial_mean[0, 0] += 0.5
     target = be.compile(source)
-    with pytest.raises(RuntimeError, match="global gathered complete window: incompatible snapshot configuration"):
+    with pytest.raises(ValueError, match="Incompatible snapshot"):
         target.resume(snapshot, 4, monitors=windows)
-    assert target._sim.t_abs() == 7
+    assert target._last_runner is None
 
 
 def test_mixed_rate_global_windows_native_gather_checks_and_scope(cpp):
-    compiled = cpp.CppHybridBackend().compile(_network(cadence=MIXED_CADENCE))
-    gather = compiled._gathered_window_sources(DT)
-    sim = compiled._sim
-    window = dict(slot=0, kind=4, istep=4, dt=DT, complete_window=True)
-    # The perturbed source clock rounds to the native float32 but does not match K*dt.
-    with pytest.raises(RuntimeError, match="declared source clock or cadence"):
-        sim.set_global_monitors([gather[0], dict(gather[1], source_dt=3 * DT + 1e-8)], [window])
-    with pytest.raises(RuntimeError, match="invalid period, kind or clock"):
-        sim.set_global_monitors(gather, [dict(window, cadence_K=3)])
-    with pytest.raises(RuntimeError, match="invalid period, kind or clock"):
-        sim.set_global_monitors(gather, [dict(window, dt=3 * DT)])
-    with pytest.raises(RuntimeError, match="homogeneous observed VOIs"):
-        sim.set_global_monitors([gather[0], dict(gather[1], observed_terms=["V", "W"])], [window])
-    with pytest.raises(RuntimeError, match="complete, disjoint node gather"):
-        sim.set_global_monitors([gather[0], dict(gather[1], node_indices=[0, 1, 2])], [window])
-    with pytest.raises(RuntimeError, match="mixed-rate gather requires complete-window monitors"):
-        sim.set_global_monitors(gather, [window, dict(slot=1, kind=8)])  # no generic global Projection
-    sim.set_global_monitors(gather, [window])
-    with pytest.raises(RuntimeError, match="detach before changing observed rows"):
-        sim.set_voi(1, [0, 1])
-    with pytest.raises(RuntimeError, match="detach before changing the clock"):
-        sim.set_opts(0, 2 * DT, 1)
+    be = cpp.CppHybridBackend()
+    compiled = be.compile(_network(cadence=MIXED_CADENCE))
     with pytest.raises(ValueError, match="commensurate with master dt"):
         compiled.run(4, monitors=_windows(period=3.5 * DT), initial_states=INITIAL)
-    assert sim.t_abs() == 0
+    assert compiled._last_runner is None
+
+    # Overlapping node_indices are rejected before any runner steps.
+    bad_map = be.compile(_network(cadence=MIXED_CADENCE, maps=((3, 0), (0, 1, 2))))
+    with pytest.raises(ValueError, match="disjoint node_indices"):
+        bad_map.run(4, monitors=_windows(), initial_states=INITIAL)
+    assert bad_map._last_runner is None
+
+    # Heterogeneous observed VOIs do not stage a strict global gather.
+    het = be.compile(_network(cadence=MIXED_CADENCE, observed=(("W", "V"), ("V", "W"))))
+    _, snap = het.run(4, monitors=[monitors.TemporalAverage(period=4 * DT)],
+                      initial_states=INITIAL, return_snapshot=True)
+    assert snap["monitor_sig"]["has_strict_global"] is False

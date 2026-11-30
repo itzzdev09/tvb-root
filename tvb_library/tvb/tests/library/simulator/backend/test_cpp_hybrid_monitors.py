@@ -50,7 +50,7 @@ def _run_python_monitors(monitors, nstep=NSTEP, chunk_size=None):
     raw_step1 = _run_python_network(ns, nstep)
     cs = chunk_size if chunk_size is not None else _hc._compute_chunk_size(monitors, DT)
     raw_agg = _hc._aggregate_raw_outputs(raw_step1, cs)
-    subnet_infos = CppHybridBackend()._analyse(ns).subnets
+    subnet_infos = CppHybridBackend().compile(ns)._analysis.subnets
     return _hc._apply_monitors(
         raw_agg,
         monitors,
@@ -319,8 +319,9 @@ def test_kernel_engine_streams_are_used():
     assert n_samples >= 1, "engine must emit Bold samples"
 
 
-def test_chunk_size_gt1_all_kernel_monitors():
-    """chunk_size > 1 stays > 1 (no cs=1 fallback, need_tavg=False) for C++ kmon monitors."""
+def test_chunk_size_gt1_all_kernel_monitors(monkeypatch):
+    """chunk_size > 1 stays > 1 (no cs=1 fallback, need_raw=False) for C++ v2 IR monitors."""
+    from tvb.simulator.backend.cpp_hybrid.backend import CompiledCppSim
     from tvb.simulator.monitors import (
         AfferentCouplingTemporalAverage,
         Bold,
@@ -336,20 +337,23 @@ def test_chunk_size_gt1_all_kernel_monitors():
 
     be = CppHybridBackend()
     seen = {}
-    orig_rc = be._run_compiled
+    orig_plan = CompiledCppSim._plan_run
 
-    def spy_rc(*args, **kwargs):
-        seen["cs"] = kwargs.get("chunk_size")
-        seen["need_tavg"] = kwargs.get("need_tavg")
-        seen["need_ctavg"] = kwargs.get("need_ctavg")
-        return orig_rc(*args, **kwargs)
+    def spy_plan(self, **kwargs):
+        plan_info = orig_plan(self, **kwargs)
+        seen["cs"] = plan_info["chunk_size"]
+        seen["need_raw"] = plan_info["need_raw"]
+        seen["need_ctavg"] = plan_info["need_ctavg"]
+        seen["py_global_indices"] = set(plan_info["py_global_indices"])
+        return plan_info
 
-    be._run_compiled = spy_rc
+    monkeypatch.setattr(CompiledCppSim, "_plan_run", spy_plan)
     cpp_out = be.run_network(_network(), NSTEP, chunk_size=5, monitors=mons)
 
     assert seen["cs"] == 5
-    assert seen["need_tavg"] is False
+    assert seen["need_raw"] is False
     assert seen["need_ctavg"] is False
+    assert seen["py_global_indices"] == set()
     ref_out = [_gather_temporal_reference(ref_out[0]), *ref_out[1:]]
     _assert_streams(ref_out, cpp_out, "chunk_size=5 all kmon")
 
@@ -390,8 +394,9 @@ def test_voi_subset_selection_all_monitors():
                 )
 
 
-def test_multisubnet_global_and_spatial_average_monitors_cpp():
+def test_multisubnet_global_and_spatial_average_monitors_cpp(monkeypatch):
     """Eligible native global windows retain values and use interval midpoints."""
+    from tvb.simulator.backend.cpp_hybrid.backend import CompiledCppSim
     from tvb.simulator.monitors import GlobalAverage, SpatialAverage
 
     sa = SpatialAverage(period=0.5)
@@ -404,16 +409,19 @@ def test_multisubnet_global_and_spatial_average_monitors_cpp():
 
     be = CppHybridBackend()
     seen = {}
-    orig_rc = be._run_compiled
+    orig_plan = CompiledCppSim._plan_run
 
-    def spy_rc(*args, **kwargs):
-        seen["need_tavg"] = kwargs.get("need_tavg")
-        return orig_rc(*args, **kwargs)
+    def spy_plan(self, **kwargs):
+        plan_info = orig_plan(self, **kwargs)
+        seen["need_raw"] = plan_info["need_raw"]
+        seen["py_global_indices"] = set(plan_info["py_global_indices"])
+        return plan_info
 
-    be._run_compiled = spy_rc
+    monkeypatch.setattr(CompiledCppSim, "_plan_run", spy_plan)
     cpp_out = be.run_network(_network(), NSTEP, monitors=mons)
 
-    assert seen["need_tavg"] is False
+    assert seen["need_raw"] is False
+    assert seen["py_global_indices"] == set()
     _assert_streams(ref_out, cpp_out, "multi-subnet Global/Spatial")
     for ((times, _),) in cpp_out:
         np.testing.assert_array_equal(times, (np.arange(5, NSTEP + 1, 5) - 2.5) * DT)
@@ -434,9 +442,12 @@ def test_bold_and_tavg_mid_period_snapshot_resume_in_cpp():
 
     sim = CppHybridBackend().compile(_network())
     p1, snap = sim.run(25, chunk_size=5, monitors=mons, return_snapshot=True)
-    assert snap.get("kmon_states") is not None
-    assert "coclock_window_config" in snap["kmon_global_states"][0]
-    assert not snap.get("monitor_states"), "C++ kmon should not populate Python _bold_states"
+    assert snap["step"] == 25
+    assert isinstance(snap.get("ir_checkpoint"), bytes) and len(snap["ir_checkpoint"]) > 0
+    assert snap.get("plan_hash") == snap["monitor_sig"]["plan_hash"]
+    assert snap["monitor_sig"]["has_strict_global"] is True
+    assert len(snap["states"]) == 2
+    assert not snap.get("monitor_states"), "C++ v2 IR monitors should not populate Python _bold_states"
 
     p2 = sim.resume(snap, NSTEP - 25, chunk_size=5, monitors=mons)
     assert len(p1) == len(cont) == len(p2)

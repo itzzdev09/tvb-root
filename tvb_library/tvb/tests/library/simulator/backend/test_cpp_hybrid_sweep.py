@@ -706,46 +706,40 @@ def test_spatial_per_node_params_generic_models_and_mismatch():
 
 
 def test_unsupported_model_flag_modes_rejected():
-    """Hopfield(dynamic=True) and EpileptorRestingState(modification=True) raise NotImplementedError."""
+    """v2 IR supports Hopfield(dynamic=0/1) and EpileptorRestingState(modification=False/True) with Python parity."""
     cpp = CppHybridBackend()
 
-    m_hop_bad = Hopfield(dynamic=np.array([1]))
-    m_hop_bad.configure()
-    sn_hop_bad = Subnetwork(
-        name="H", model=m_hop_bad, scheme=HeunDeterministic(dt=DT), nnodes=2,
-    ).configure()
-    ns_hop_bad = NetworkSet(subnets=[sn_hop_bad], projections=[]).configure()
-    with pytest.raises(NotImplementedError, match="dynamic"):
-        cpp.compile(ns_hop_bad)
+    cases = [
+        ("Hopfield(dynamic=1)", lambda: Hopfield(dynamic=np.array([1]))),
+        ("Hopfield(dynamic=0)", lambda: Hopfield(dynamic=np.array([0]))),
+        (
+            "EpileptorRestingState(modification=True)",
+            lambda: EpileptorRestingState(modification=np.array([True])),
+        ),
+        (
+            "EpileptorRestingState(modification=False)",
+            lambda: EpileptorRestingState(modification=np.array([False])),
+        ),
+    ]
+    for label, make_model in cases:
+        def _build():
+            m = make_model()
+            m.configure()
+            sn = Subnetwork(
+                name="S", model=m, scheme=HeunDeterministic(dt=DT), nnodes=2,
+            ).configure()
+            return NetworkSet(subnets=[sn], projections=[]).configure()
 
-    m_hop_ok = Hopfield(dynamic=np.array([0]))
-    m_hop_ok.configure()
-    sn_hop_ok = Subnetwork(
-        name="H", model=m_hop_ok, scheme=HeunDeterministic(dt=DT), nnodes=2,
-    ).configure()
-    ns_hop_ok = NetworkSet(subnets=[sn_hop_ok], projections=[]).configure()
-    cpp._check_compatibility(ns_hop_ok)
-
-    m_ers_bad = EpileptorRestingState(modification=np.array([True]))
-    m_ers_bad.configure()
-    sn_ers_bad = Subnetwork(
-        name="E", model=m_ers_bad, scheme=HeunDeterministic(dt=DT), nnodes=2,
-    ).configure()
-    ns_ers_bad = NetworkSet(subnets=[sn_ers_bad], projections=[]).configure()
-    with pytest.raises(NotImplementedError, match="modification"):
-        cpp.compile(ns_ers_bad)
-
-    m_ers_ok = EpileptorRestingState(modification=np.array([False]))
-    m_ers_ok.configure()
-    sn_ers_ok = Subnetwork(
-        name="E", model=m_ers_ok, scheme=HeunDeterministic(dt=DT), nnodes=2,
-    ).configure()
-    ns_ers_ok = NetworkSet(subnets=[sn_ers_ok], projections=[]).configure()
-    cpp._check_compatibility(ns_ers_ok)
+        compiled = cpp.compile(_build())
+        cp_out = compiled.run(10)
+        py_out = _run_python_network(_build(), 10)
+        np.testing.assert_allclose(
+            cp_out[0][1], py_out[0][1], rtol=1e-3, atol=1e-4, err_msg=label
+        )
 
 
 def test_kuramoto_cfun_inv_N_lowering():
-    """Kuramoto cfun lowers inv_N = 1.0 / len(source_cvar) in ProjectionInfo."""
+    """Kuramoto cfun lowers inv_N = 1.0 / len(source_cvar) in IR ProjectionSpec."""
     import scipy.sparse as sp
 
     A = _mpr_subnetwork("A", 3)
@@ -761,10 +755,11 @@ def test_kuramoto_cfun_inv_N_lowering():
         scale=1.0, cv=1.0, dt=DT,
     )
     ns = NetworkSet(subnets=[A, B], projections=[proj]).configure()
-    analysis = CppHybridBackend()._analyse(ns)
-    assert len(analysis.projections) == 2
-    for pr in analysis.projections:
-        np.testing.assert_allclose(pr.cfun_params, [2.5, 0.5], rtol=0, atol=0)
+    compiled = CppHybridBackend().compile(ns)
+    assert len(compiled._net_spec.projections) == 1
+    pspec = compiled._net_spec.projections[0]
+    assert len(pspec.channels) == 2
+    np.testing.assert_allclose(pspec.coupling_params[:2], [2.5, 0.5], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("dt_val,exact_grid", [(0.125, True), (DT, False)])

@@ -67,7 +67,9 @@ def _network(constant=False, merged=True, harmonic=None):
 def _set_cpp_monitor_route(route, monkeypatch):
     if not route.startswith("cpp-"):
         return
+    pytest.importorskip("tvb.simulator.backend.cpp_hybrid._cpp_hybrid")
     cpp = pytest.importorskip("tvb.simulator.backend.cpp_hybrid")
+    cpp_backend = pytest.importorskip("tvb.simulator.backend.cpp_hybrid.backend")
     cls = cpp.CppHybridBackend
     if route == "cpp-host":
         original_init = cls.__init__
@@ -78,15 +80,28 @@ def _set_cpp_monitor_route(route, monkeypatch):
 
         monkeypatch.setattr(cls, "__init__", host_init)
 
-    # Verify routing at spec lowering, not by assuming numerical agreement.
-    original_spec = cls._monitor_attach_spec
+    # Verify routing at v2 IR monitor planning, not by assuming numerical agreement.
+    original_plan = cpp_backend.CompiledCppSim._plan_run
     lowered = []
 
-    def record_spec(self, slot, monitor, *args, **kwargs):
-        lowered.append(type(monitor).__name__)
-        return original_spec(self, slot, monitor, *args, **kwargs)
+    def record_plan(self, *, monitors=None, subnet_monitors=None, **kwargs):
+        plan_info = original_plan(
+            self, monitors=monitors, subnet_monitors=subnet_monitors, **kwargs
+        )
+        if monitors is not None:
+            for mi, m in enumerate(monitors):
+                if mi not in plan_info["py_global_indices"]:
+                    lowered.append(type(m).__name__)
+        sn_map = plan_info.get("sn_mons_map")
+        if sn_map is not None:
+            for sname, rm_list in sn_map.items():
+                ld = plan_info["local_dispatch"].get(sname, {})
+                for ri, rm in enumerate(rm_list):
+                    if ri in ld:
+                        lowered.append(type(rm).__name__)
+        return plan_info
 
-    monkeypatch.setattr(cls, "_monitor_attach_spec", record_spec)
+    monkeypatch.setattr(cpp_backend.CompiledCppSim, "_plan_run", record_plan)
     return lowered
 
 
@@ -286,6 +301,7 @@ def test_public_noncommensurate_projection_period(route, monkeypatch):
 
 
 def _cpp_backend(use_kernel):
+    pytest.importorskip("tvb.simulator.backend.cpp_hybrid._cpp_hybrid")
     cpp = pytest.importorskip("tvb.simulator.backend.cpp_hybrid")
     backend = cpp.CppHybridBackend()
     backend.enable_kernel_monitors = use_kernel

@@ -11,7 +11,7 @@ from tvb.simulator.monitors import Raw, RawVoi, SubSample, TemporalAverage
 
 @pytest.mark.parametrize("monitor, stride", [(Raw, 1), (RawVoi, 1), (SubSample, 2)])
 def test_cpp_public_automatic_chunk_preserves_monitor_cadence(monitor, stride):
-    pytest.importorskip("tvb.simulator.backend.cpp_hybrid")
+    pytest.importorskip("tvb.simulator.backend.cpp_hybrid._cpp_hybrid")
     dt, nstep = 0.125, 16
     initial = np.array([[[1.0], [-0.5]]])
     subnet = Subnetwork(name="linear", model=Linear(gamma=np.array([-0.5])),

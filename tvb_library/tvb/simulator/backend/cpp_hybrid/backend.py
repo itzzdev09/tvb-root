@@ -8,6 +8,7 @@ Python keeps control of the simulation; data arrays stay in NumPy float32.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import hashlib
 import sys
@@ -15,8 +16,7 @@ from typing import List, Optional
 
 import numpy as np
 
-from . import _cpp_hybrid, _monitor_plan
-from ._cpp_hybrid import Sim
+from . import _cpp_hybrid
 
 # generic (expression-generated) model ids start at 100 (see _core.cpp)
 _GENERIC_BASE = 100
@@ -270,24 +270,1822 @@ class NetworkAnalysis:
         return self.subnets
 
 
-class CompiledCppSim:
-    """A compiled simulation for a NetworkSet; run without re-building."""
+def _complete_window_istep(
+    m, dt: float, scope: str = "regional", clock_name: str = "source"
+) -> int:
+    """Validate that monitor *m*'s period is an exact positive integer multiple of *dt*."""
+    ticks = float(m.period) / float(dt)
+    if np.isfinite(ticks):
+        nearest = round(ticks)
+        if (
+            1 <= nearest <= np.iinfo(np.int32).max
+            and abs(ticks - nearest) <= 8 * np.spacing(float(nearest))
+        ):
+            return int(nearest)
+    raise ValueError(
+        f"C++ {scope} {type(m).__name__} period {m.period!r} must be "
+        f"commensurate with {clock_name} dt {dt!r} (a positive integer number of ticks)"
+    )
 
-    def __init__(self, backend, analysis, network_set, sim, width):
+
+def _checked_voi_list(m, n_src_v: int, scope: str) -> list:
+    """Validate monitor variables_of_interest before narrowing to C++ int32."""
+    voi = getattr(m, "variables_of_interest", None)
+    if voi is None:
+        return []
+    arr = np.asarray(voi)
+    if (
+        arr.ndim != 1
+        or arr.dtype.kind not in "iu"
+        or np.any(arr < 0)
+        or np.any(arr >= n_src_v)
+    ):
+        raise ValueError(f"C++ {scope} require valid observed VOI indices")
+    return [int(v) for v in arr.tolist()]
+
+
+def _validate_spatial_mean_complete(
+    m, n_space: int, scope: str, *, check_real_dtype: bool = True
+) -> np.ndarray:
+    """Validate preconfigured finite 2D spatial_mean weights for complete-window SpatialAverage."""
+    weights = getattr(m, "spatial_mean", None)
+    if check_real_dtype and weights is not None and np.asarray(weights).dtype.kind not in "fiu":
+        raise ValueError(
+            f"C++ {scope} SpatialAverage requires real spatial_mean weights"
+        )
+    if weights is not None:
+        with np.errstate(over="ignore"):
+            weights_arr = np.asarray(weights, dtype=np.float32, order="C")
+    else:
+        weights_arr = None
+    if (
+        weights_arr is None
+        or weights_arr.ndim != 2
+        or not weights_arr.shape[0]
+        or weights_arr.shape[1] != n_space
+        or not np.isfinite(weights_arr).all()
+    ):
+        raise ValueError(
+            f"C++ {scope} SpatialAverage complete windows require finite "
+            "preconfigured spatial_mean weights with one column per source node"
+        )
+    return weights_arr
+
+
+def _validate_regional_projection(m, n_src_v: int, n_space: int) -> None:
+    """Validate regional EEG/MEG/iEEG monitor operator and sensor metadata."""
+    if getattr(m, "obsnoise", None) is not None:
+        raise NotImplementedError("C++ EEG/MEG/iEEG require obsnoise=None")
+
+    _checked_voi_list(m, n_src_v, "EEG/MEG/iEEG")
+
+    gain_raw = m._gain if getattr(m, "_gain_is_explicit", False) else None
+    gain = np.asarray(gain_raw)
+    if (
+        gain.dtype.kind not in "fiu"
+        or gain.ndim != 2
+        or not gain.shape[0]
+        or gain.shape[1] != n_space
+    ):
+        raise ValueError(
+            "C++ EEG/MEG/iEEG require a finite preconfigured sensor-by-local-region gain"
+        )
+    with np.errstate(over="ignore"):
+        gain_f32 = np.array(gain, dtype=np.float32, order="C", copy=True)
+    if not np.isfinite(gain_f32).all():
+        raise ValueError(
+            "C++ EEG/MEG/iEEG require a finite preconfigured sensor-by-local-region gain"
+        )
+
+    n_sensors = int(gain_f32.shape[0])
+    sensors = getattr(m, "sensors", None)
+    labels = usable = None
+    if sensors is not None:
+        labels = getattr(sensors, "labels", None)
+        usable = getattr(sensors, "usable", None)
+        if labels is None or np.asarray(labels).shape != (n_sensors,):
+            raise ValueError(
+                "C++ projection sensor labels must align with gain rows"
+            )
+        if usable is not None and np.asarray(usable).shape != (n_sensors,):
+            raise ValueError(
+                "C++ projection usable sensor mask must align with gain rows"
+            )
+
+    if isinstance(m, EEG) and getattr(m, "reference", None):
+        if labels is None:
+            raise ValueError("C++ EEG reference requires ordered sensor labels")
+        if str(m.reference).lower() != "average":
+            matches = np.flatnonzero(np.asarray(labels) == m.reference)
+            if matches.size != 1:
+                raise ValueError(
+                    f"C++ EEG reference {m.reference!r} must name one sensor"
+                )
+
+
+def _projection_companion_identity(m, dt: float, n_src_v: int) -> tuple:
+    """Fingerprint a bare Projection companion monitor for snapshot resume verification."""
+    def _arr_id(values):
+        if values is None:
+            return None
+        arr = np.asarray(values, dtype="<f4", order="C")
+        if not arr.size:
+            return None
+        return arr.shape, hashlib.sha256(arr).hexdigest()
+
+    istep = (
+        max(1, int(round(float(m.period) / float(dt))))
+        if getattr(m, "period", None)
+        else 1
+    )
+    voi_raw = getattr(m, "variables_of_interest", None)
+    if voi_raw is None or np.asarray(voi_raw).size == 0:
+        voi_tuple = tuple(range(n_src_v))
+    else:
+        voi_tuple = tuple(int(v) for v in np.asarray(voi_raw).ravel())
+
+    gain_arr = np.ascontiguousarray(m.gain, dtype=np.float32)
+    ref_vec = None
+    rv = getattr(m, "_ref_vec", None)
+    if rv is not None:
+        rv_mask = getattr(m, "_ref_vec_mask", None)
+        if rv_mask is not None:
+            ref_vec = np.zeros(gain_arr.shape[0], dtype=np.float32)
+            ref_vec[np.asarray(rv_mask, dtype=bool)] = np.asarray(rv, dtype=np.float32)
+        else:
+            ref_vec = np.ascontiguousarray(rv, dtype=np.float32).ravel()
+    return (
+        istep,
+        1,
+        float(dt),
+        voi_tuple,
+        _arr_id(gain_arr),
+        _arr_id(ref_vec),
+    )
+
+
+def _is_stock_v2_monitor(m) -> bool:
+    """True when *m* is a stock TVB monitor lowerable directly to ``ir.MonitorSpec``."""
+    from tvb.simulator import monitors as tvb_mon
+
+    ir = _cpp_hybrid.ir
+    if isinstance(m, ir.MonitorSpec):
+        return True
+    stock_types = (
+        tvb_mon.BalloonWindkessel,
+        tvb_mon.EEG,
+        tvb_mon.MEG,
+        tvb_mon.iEEG,
+        tvb_mon.Projection,
+        tvb_mon.BoldRegionROI,
+        tvb_mon.Bold,
+        tvb_mon.AfferentCouplingTemporalAverage,
+        tvb_mon.AfferentCoupling,
+        tvb_mon.RawVoi,
+        tvb_mon.Raw,
+        tvb_mon.SubSample,
+        tvb_mon.TemporalAverage,
+        tvb_mon.GlobalAverage,
+        tvb_mon.SpatialAverage,
+    )
+    m_cls = type(m)
+    base = next((b for b in m_cls.__mro__ if b in stock_types), None)
+    if base is None:
+        return False
+    for meth in ("record", "sample"):
+        if getattr(m_cls, meth, None) is not getattr(base, meth, None) or meth in vars(m):
+            return False
+    return True
+
+
+def _extract_voi_term_names(model, voi_specs) -> list:
+    """Return canonical observed VOI term strings for homogeneous gather checks."""
+    ir = _cpp_hybrid.ir
+    svar_names = tuple(str(s) for s in model.state_variables)
+    out = []
+    for vt in voi_specs:
+        if vt.op == ir.VoiOp.Select:
+            out.append(svar_names[int(vt.a)])
+        elif vt.op == ir.VoiOp.Sum:
+            out.append(f"{svar_names[int(vt.a)]}+{svar_names[int(vt.b)]}")
+        else:
+            out.append(f"{svar_names[int(vt.a)]}-{svar_names[int(vt.b)]}")
+    return out
+
+
+def _network_has_discrete_stim(network_set) -> bool:
+    """True if any subnetwork carries a stimulus that requires discrete temporal arrays."""
+    from . import ir_adapters as _ir_adapters
+
+    for sn in network_set.subnets:
+        for st in (getattr(sn, "stimuli", None) or ()):
+            pat = getattr(st, "stimulus", None)
+            temp = getattr(pat, "temporal", None) if pat is not None else None
+            if not _ir_adapters._is_stock_analytic_temporal_equation(temp):
+                return True
+    return False
+
+
+def _build_lightweight_analysis(
+    network_set: NetworkSet, net_spec, compiled_net
+) -> NetworkAnalysis:
+    """Build a lightweight ``NetworkAnalysis`` view directly from v2 ``CompiledNetwork``."""
+    ir = _cpp_hybrid.ir
+    subnets_out = []
+    for sn, sn_spec, csn in zip(
+        network_set.subnets, net_spec.subnets, compiled_net.subnets
+    ):
+        voi_flat = []
+        for vt in sn_spec.voi_specs:
+            kind = 0 if vt.op == ir.VoiOp.Select else (2 if vt.op == ir.VoiOp.Sum else 1)
+            voi_flat.extend([kind, int(vt.a), int(vt.b)])
+        is_stoch = isinstance(sn.scheme, (HeunStochastic, EulerStochastic))
+        integ_id = 1 if isinstance(sn.scheme, (HeunDeterministic, HeunStochastic)) else 0
+        nsig = None
+        seed = 0
+        ntau = 0.0
+        if is_stoch:
+            nz = getattr(sn.scheme, "noise", None)
+            if nz is not None:
+                nsig = np.asarray(nz.nsig, dtype=np.float64).ravel()
+                if nsig.size == 1:
+                    nsig = np.full(int(csn.n_svar), float(nsig[0]))
+                seed = int(getattr(nz, "noise_seed", 0) or 0)
+                ntau = float(getattr(nz, "ntau", 0.0) or 0.0)
+        raw_idx = getattr(sn, "node_indices", None)
+        node_idx = (
+            np.asarray(raw_idx, dtype=np.int64)
+            if raw_idx is not None and np.asarray(raw_idx).dtype.kind in "iu"
+            else (np.asarray(raw_idx) if raw_idx is not None else None)
+        )
+        subnets_out.append(SubnetworkInfo(
+            name=str(csn.name),
+            n_nodes=int(csn.n_nodes),
+            n_svar=int(csn.n_svar),
+            n_parm=int(csn.n_parm),
+            n_cvar=int(csn.n_cvar),
+            model_id=int(csn.model_id),
+            model_name=str(csn.model_name),
+            model=sn.model,
+            voi=voi_flat,
+            dt=float(csn.dt),
+            k=int(csn.K),
+            horizon=int(csn.horizon),
+            n_modes=int(csn.n_modes),
+            is_stochastic=is_stoch,
+            noise_nsig=nsig,
+            noise_seed=seed,
+            noise_ntau=ntau,
+            stimuli=list(getattr(sn, "stimuli", None) or ()),
+            node_indices=node_idx,
+            integ_id=integ_id,
+        ))
+    return NetworkAnalysis(
+        subnets=subnets_out,
+        projections=[],
+        dt=float(compiled_net.dt0),
+    )
+
+
+class CompiledCppSim:
+    """A compiled v2 IR simulation for a NetworkSet; run without re-building."""
+
+    def __init__(
+        self,
+        backend,
+        network_set: NetworkSet,
+        net_spec,
+        compiled_net,
+        width: int = 1,
+    ):
         self._backend = backend
-        self._analysis = analysis
         self._network_set = network_set
-        self._sim = sim
-        self._width = width
+        self.network_set = network_set
+        self._width = int(width)
+        self.width = int(width)
+        self._enable_kernel_monitors_override = None
+
+        self._net_spec = net_spec
+        self._compiled_net = compiled_net
+        self.compiled_net = compiled_net
+        self._dt0 = float(compiled_net.dt0)
+        self.dt0 = self._dt0
+        self.subnets = list(compiled_net.subnets)
+
+        self._subnet_names = [str(csn.name) for csn in compiled_net.subnets]
+        self._K_list = [int(csn.K) for csn in compiled_net.subnets]
+        self._n_svar_list = [int(csn.n_svar) for csn in compiled_net.subnets]
+        self._n_nodes_list = [int(csn.n_nodes) for csn in compiled_net.subnets]
+        self._n_modes_list = [int(csn.n_modes) for csn in compiled_net.subnets]
+        self._n_voi_list = [int(csn.n_voi) for csn in compiled_net.subnets]
+        self._n_cvar_list = [int(csn.n_cvar) for csn in compiled_net.subnets]
+        self._custom_libs = [
+            csn.custom_kernel
+            for csn in compiled_net.subnets
+            if csn.custom_kernel is not None
+        ]
+        self._voi_specs = [list(sn_s.voi_specs) for sn_s in net_spec.subnets]
+        self._voi_term_names = [
+            _extract_voi_term_names(sn.model, vs)
+            for sn, vs in zip(network_set.subnets, self._voi_specs)
+        ]
+
+        from tvb.simulator import integrators as tvb_integ
+        self._has_stochastic = any(
+            isinstance(sn.scheme, tvb_integ.IntegratorStochastic)
+            for sn in network_set.subnets
+        )
+        self._has_discrete_stim = _network_has_discrete_stim(network_set)
+        self._compiled_nets = {("numpy", 0, None): (net_spec, compiled_net)}
+
+        self._analysis = _build_lightweight_analysis(network_set, net_spec, compiled_net)
         self._bold_states = None
-        self._kmon_armed_keys = set()
-        self._pending_kmon_states = None
-        self._pending_kmon_global_states = None
-        self._pending_projection_sidecars = None
-        self._pending_cpp_rng_states = None
+        self._cached_key = None
+        self._cached_plan = None
+        self._cached_runner = None
+        self._cached_bold_slots = ()
+        self._last_runner = None
+
+    @property
+    def enable_kernel_monitors(self) -> bool:
+        if self._enable_kernel_monitors_override is not None:
+            return bool(self._enable_kernel_monitors_override)
+        return bool(getattr(self._backend, "enable_kernel_monitors", True))
+
+    @enable_kernel_monitors.setter
+    def enable_kernel_monitors(self, value: bool) -> None:
+        self._enable_kernel_monitors_override = bool(value)
 
     def warmup(self) -> float:
         return 0.0  # no JIT: nothing to warm up
+
+    def _get_compiled_net(
+        self,
+        rng_mode: str,
+        total_steps: int,
+        seed_override: Optional[int] = None,
+    ):
+        """Return ``(net_spec, compiled_net)`` for the requested RNG mode & discrete stim horizon."""
+        from . import ir_adapters as _ir_adapters
+
+        ir = _cpp_hybrid.ir
+        eff_rng = rng_mode if self._has_stochastic else "numpy"
+        eff_steps = int(total_steps) if self._has_discrete_stim else 0
+        eff_seed = (
+            int(seed_override)
+            if (seed_override is not None and self._has_stochastic and eff_rng == "philox")
+            else None
+        )
+        key = (eff_rng, eff_steps, eff_seed)
+        cached = self._compiled_nets.get(key)
+        if cached is not None:
+            return cached
+        # Reuse existing compiled_net if discrete stim length is already long enough
+        if self._has_discrete_stim:
+            for (k_rng, k_steps, k_seed), val in self._compiled_nets.items():
+                if k_rng == eff_rng and k_seed == eff_seed and k_steps >= eff_steps:
+                    return val
+
+        ns_spec, _ = _ir_adapters.lower_hybrid_network(
+            self._network_set,
+            monitors=[],
+            profile=ir.ScientificProfile.HybridLegacy,
+            nstep=eff_steps,
+            rng_mode=eff_rng,
+        )
+        if eff_seed is not None:
+            for sn_s in ns_spec.subnets:
+                if sn_s.noise.kind != _ir_adapters._noise_kind_disabled():
+                    sn_s.noise.seed = int(eff_seed) & 0xFFFFFFFFFFFFFFFF
+        c_net = ir.compile_network(ns_spec)
+        self._compiled_nets[key] = (ns_spec, c_net)
+        return ns_spec, c_net
+
+    def _validate_gathered_sources(self, *, strict_for_bw: bool = False) -> bool:
+        """Check whether multi-subnet sources form a valid homogeneous canonical regional gather."""
+        subnets = list(self._network_set.subnets)
+        n_sn = len(subnets)
+        if n_sn <= 1:
+            return False
+        raw_indices = [getattr(sn, "node_indices", None) for sn in subnets]
+        if (
+            any(ix is None for ix in raw_indices)
+            or any(nm != 1 for nm in self._n_modes_list)
+            or not self._voi_term_names[0]
+            or any(vt != self._voi_term_names[0] for vt in self._voi_term_names[1:])
+        ):
+            if strict_for_bw:
+                raise ValueError(
+                    "BalloonWindkessel requires compatible regional sources and explicit node_indices"
+                )
+            return False
+
+        total_nodes = sum(self._n_nodes_list)
+        if total_nodes > np.iinfo(np.int32).max:
+            raise ValueError(
+                "C++ gathered global complete windows: node gather extent out of range"
+            )
+        seen = set()
+        for nn, ix in zip(self._n_nodes_list, raw_indices):
+            arr = np.asarray(ix)
+            if (
+                nn < 1
+                or arr.shape != (nn,)
+                or arr.dtype.kind not in "iu"
+                or np.any(arr < 0)
+                or np.any(arr >= total_nodes)
+            ):
+                raise ValueError(
+                    "C++ gathered global complete windows: invalid node_indices"
+                )
+            seen.update(int(v) for v in arr.tolist())
+        if len(seen) != total_nodes:
+            raise ValueError(
+                "C++ gathered global complete windows require complete, disjoint node_indices"
+            )
+        return True
+
+    def _can_global_gather_layout(self) -> tuple:
+        """Return ``(layout_ok, has_indices)`` for multi-subnet Global-and-slice execution."""
+        subnets = list(self._network_set.subnets)
+        if len(subnets) <= 1:
+            return False, False
+        raw_indices = [getattr(sn, "node_indices", None) for sn in subnets]
+        if all(ix is None for ix in raw_indices):
+            return True, False
+        if any(ix is None for ix in raw_indices):
+            return False, False
+        total_nodes = sum(self._n_nodes_list)
+        seen = set()
+        for nn, ix in zip(self._n_nodes_list, raw_indices):
+            arr = np.asarray(ix)
+            if (
+                arr.shape != (nn,)
+                or arr.dtype.kind not in "iu"
+                or np.any(arr < 0)
+                or np.any(arr >= total_nodes)
+            ):
+                return False, True
+            seen.update(int(v) for v in arr.tolist())
+        return (len(seen) == total_nodes), True
+
+    def _slice_global_per_subnet(self, d_global: np.ndarray, has_indices: bool) -> list:
+        """Slice a Global monitor output ``(T, V, total_nodes, ...)`` back into local subnet order."""
+        out = []
+        if has_indices:
+            for sn in self._network_set.subnets:
+                idx = np.asarray(sn.node_indices, dtype=np.intp).ravel()
+                out.append(np.ascontiguousarray(d_global[:, :, idx, ...]))
+        else:
+            off = 0
+            for nn in self._n_nodes_list:
+                out.append(np.ascontiguousarray(d_global[:, :, off : off + nn, ...]))
+                off += nn
+        return out
+
+    def _normalize_subnet_monitors(self, subnet_monitors) -> Optional[dict]:
+        """Normalize optional per-subnet Recorder monitors into ``{sn.name: [Monitor, ...]}``."""
+        if subnet_monitors is None:
+            return None
+        local_lists = (
+            subnet_monitors.values()
+            if isinstance(subnet_monitors, dict)
+            else subnet_monitors
+        )
+        if any(
+            isinstance(getattr(m, "monitor", m), _REGIONAL_PROJECTION_MONITORS)
+            for ms in local_lists
+            for m in (ms or ())
+        ):
+            raise NotImplementedError(
+                "C++ EEG/MEG/iEEG cannot be local or Recorder monitors"
+            )
+        if isinstance(subnet_monitors, dict):
+            valid_names = set(self._subnet_names)
+            unknown = set(subnet_monitors.keys()) - valid_names
+            if unknown:
+                raise ValueError(
+                    f"Unknown subnetwork(s) {sorted(unknown)} in subnet_monitors; "
+                    f"expected subset of {self._subnet_names}."
+                )
+            return {
+                sname: [getattr(m, "monitor", m) for m in (subnet_monitors.get(sname) or ())]
+                for sname in self._subnet_names
+            }
+        return {
+            sname: [
+                getattr(m, "monitor", m)
+                for m in (subnet_monitors[si] if si < len(subnet_monitors) else ())
+            ]
+            for si, sname in enumerate(self._subnet_names)
+        }
+
+    def _plan_run(
+        self,
+        *,
+        nstep: int,
+        chunk_size: Optional[int],
+        monitors: Optional[list],
+        subnet_monitors,
+        rng_mode: str,
+        kwargs: dict,
+    ) -> dict:
+        """Validate and lower global + local monitors into v2 ``ir.MonitorSpec`` + Python fallbacks."""
+        from . import ir_adapters as _ir_adapters
+        from tvb.simulator.monitors import (
+            AfferentCoupling,
+            AfferentCouplingTemporalAverage,
+            Bold,
+            BoldRegionROI,
+            GlobalAverage,
+            Projection,
+            Raw,
+            RawVoi,
+            SpatialAverage,
+            SubSample,
+            TemporalAverage,
+        )
+
+        ir = _cpp_hybrid.ir
+        profile = ir.ScientificProfile.HybridLegacy
+        subnets = list(self._network_set.subnets)
+        n_sn = len(subnets)
+        dt0 = self._dt0
+        same_dt = len({float(sn.scheme.dt) for sn in subnets}) <= 1
+        enable_native = bool(self.enable_kernel_monitors)
+        sn_mons_map = self._normalize_subnet_monitors(subnet_monitors)
+
+        should_merge = (n_sn > 1) and _can_merge_subnets(self._analysis.subnets)
+        gather_ok, gather_has_idx = self._can_global_gather_layout()
+        same_voi_cnt = len(set(self._n_voi_list)) == 1
+        same_cvar_cnt = len(set(self._n_cvar_list)) == 1
+        can_global_state = gather_ok and same_voi_cnt
+        can_global_cvar = gather_ok and same_cvar_cnt
+        total_nodes = sum(self._n_nodes_list)
+
+        ir_specs: List[ir.MonitorSpec] = []
+        # Map of how to unpack ir_specs back into global / local / raw outputs:
+        # global_dispatch[mi] = ("single", spec_idx) | ("per_sn", [spec_idx...])
+        #                     | ("global_slice", spec_idx) | ("local_zoh", [spec_idx...])
+        #                     | ("python", None)
+        global_dispatch = {}
+        local_dispatch = {sname: {} for sname in self._subnet_names}
+        py_global_indices = set()
+        sn_py_fallbacks = {sname: [] for sname in self._subnet_names}
+        has_py_bold = False
+        has_py_tavg = False
+        need_py_sn_tavg = False
+        need_py_sn_ctavg = False
+
+        # Strict resume metadata
+        has_strict_global = False
+        has_strict_global_bw = False
+        has_strict_local = False
+        has_gathered_windows = False
+        bw_global_slots = []
+        checked_proj_identities = {}
+        checked_proj_key = None
+        bold_spec_slots = []  # indices in ir_specs that are Bold (for multi-call stock continuation)
+
+        def _append_spec(sp: ir.MonitorSpec, *, is_bold_global: bool = False) -> int:
+            idx = len(ir_specs)
+            ir_specs.append(sp)
+            if is_bold_global:
+                bold_spec_slots.append(idx)
+            return idx
+
+        # Pre-check whether global BW or co-clock gathered windows are active
+        gathered_sources_checked = None
+        has_bw_global = bool(
+            monitors and any(isinstance(m, BalloonWindkessel) for m in monitors)
+        )
+
+        # ---- 1. Plan global monitors ----
+        if monitors is not None:
+            for mi, m in enumerate(monitors):
+                if isinstance(m, ir.MonitorSpec):
+                    sidx = _append_spec(m)
+                    global_dispatch[mi] = ("single", sidx)
+                    continue
+
+                if isinstance(m, BalloonWindkessel):
+                    if not enable_native:
+                        raise NotImplementedError(
+                            "BalloonWindkessel requires native monitor collection"
+                        )
+                    if self._width not in (1, 4, 8, 16) or any(
+                        nm != 1 for nm in self._n_modes_list
+                    ):
+                        raise NotImplementedError(
+                            "BalloonWindkessel requires a supported SIMD width and one source mode"
+                        )
+                    if n_sn == 1:
+                        if self._K_list[0] != 1 or float(subnets[0].scheme.dt) != dt0:
+                            raise NotImplementedError(
+                                "BalloonWindkessel requires one source clock"
+                            )
+                        indices = getattr(subnets[0], "node_indices", None)
+                        if indices is not None:
+                            idx_arr = np.asarray(indices)
+                            if (
+                                self._n_nodes_list[0] < 1
+                                or idx_arr.shape != (self._n_nodes_list[0],)
+                                or idx_arr.dtype.kind not in "iu"
+                                or not np.array_equal(
+                                    np.sort(idx_arr), np.arange(self._n_nodes_list[0])
+                                )
+                            ):
+                                raise ValueError(
+                                    "BalloonWindkessel requires a full regional node permutation "
+                                    "when node_indices are supplied"
+                                )
+                    else:
+                        if gathered_sources_checked is None:
+                            gathered_sources_checked = self._validate_gathered_sources(
+                                strict_for_bw=True
+                            )
+                        elif not gathered_sources_checked:
+                            raise ValueError(
+                                "BalloonWindkessel requires compatible regional sources "
+                                "and explicit node_indices"
+                            )
+                    # Period / clock validation (10 ms rules)
+                    m._output_ticks(dt0)
+                    voi = getattr(m, "variables_of_interest", None)
+                    voi_arr = None if voi is None else np.asarray(voi)
+                    if (
+                        voi_arr is None
+                        or voi_arr.shape != (1,)
+                        or voi_arr.dtype.kind not in "iu"
+                        or not 0 <= int(voi_arr[0]) < self._n_voi_list[0]
+                    ):
+                        raise ValueError(
+                            "BalloonWindkessel requires exactly one valid observed VOI index"
+                        )
+                    baseline = getattr(m, "drive_baseline", None)
+                    scale = getattr(m, "drive_scale", None)
+                    if (
+                        baseline is None
+                        or scale is None
+                        or not np.isfinite(baseline)
+                        or not np.isfinite(scale)
+                    ):
+                        raise ValueError(
+                            "BalloonWindkessel requires explicit finite drive_baseline and drive_scale"
+                        )
+                    sp = _ir_adapters._lower_monitor(
+                        m,
+                        profile=profile,
+                        scope=ir.MonitorScope.Global,
+                        subnet_idx=0,
+                        mode_reduction=ir.ModeReduction.Sum,
+                        dt_fallback=dt0,
+                        rng_mode=rng_mode,
+                        subnet_hint=subnets[0] if n_sn == 1 else None,
+                    )
+                    sidx = _append_spec(sp)
+                    global_dispatch[mi] = ("single", sidx)
+                    has_strict_global = True
+                    has_strict_global_bw = True
+                    bw_global_slots.append(mi)
+                    continue
+
+                if isinstance(m, _REGIONAL_PROJECTION_MONITORS):
+                    if not enable_native:
+                        raise NotImplementedError(
+                            "C++ EEG/MEG/iEEG require native monitor collection"
+                        )
+                    if n_sn != 1:
+                        raise NotImplementedError(
+                            "C++ EEG/MEG/iEEG require one regional subnetwork"
+                        )
+                    if (
+                        self._width != 1
+                        or kwargs.get("width", 1) != 1
+                        or self._K_list[0] != 1
+                        or self._n_modes_list[0] != 1
+                        or float(subnets[0].scheme.dt) != dt0
+                    ):
+                        raise NotImplementedError(
+                            "C++ EEG/MEG/iEEG require width 1 and one source clock and mode"
+                        )
+                    indices = getattr(subnets[0], "node_indices", None)
+                    if indices is not None and not np.array_equal(
+                        indices, np.arange(self._n_nodes_list[0])
+                    ):
+                        raise ValueError(
+                            "C++ EEG/MEG/iEEG require absent or identity node_indices"
+                        )
+                    _complete_window_istep(m, dt0)
+                    _validate_regional_projection(
+                        m, self._n_voi_list[0], self._n_nodes_list[0]
+                    )
+                    sp = _ir_adapters._lower_monitor(
+                        m,
+                        profile=profile,
+                        scope=ir.MonitorScope.Global,
+                        subnet_idx=0,
+                        mode_reduction=ir.ModeReduction.Sum,
+                        dt_fallback=dt0,
+                        rng_mode=rng_mode,
+                        subnet_hint=subnets[0],
+                    )
+                    sidx = _append_spec(sp)
+                    global_dispatch[mi] = ("single", sidx)
+                    has_strict_global = True
+                    continue
+
+                is_window_cls = (
+                    isinstance(m, (TemporalAverage, GlobalAverage, SpatialAverage))
+                    and not isinstance(m, AfferentCouplingTemporalAverage)
+                    and _is_stock_v2_monitor(m)
+                )
+
+                # Multi-subnet gathered global complete windows
+                if (
+                    is_window_cls
+                    and n_sn > 1
+                    and enable_native
+                    and self._width == 1
+                    and kwargs.get("width", 1) == 1
+                    and (
+                        not isinstance(m, SpatialAverage)
+                        or getattr(m, "spatial_mean", None) is not None
+                    )
+                    and not (
+                        isinstance(m, TemporalAverage)
+                        and self._bold_states
+                        and any(
+                            k[0] == "temporal_average" and k[1] == mi
+                            for k in self._bold_states
+                        )
+                    )
+                ):
+                    if gathered_sources_checked is None:
+                        gathered_sources_checked = self._validate_gathered_sources(
+                            strict_for_bw=False
+                        )
+                    if gathered_sources_checked:
+                        _complete_window_istep(
+                            m, dt0, scope="gathered global", clock_name="master"
+                        )
+                        _checked_voi_list(
+                            m, self._n_voi_list[0], "gathered global complete windows"
+                        )
+                        if isinstance(m, SpatialAverage):
+                            _validate_spatial_mean_complete(
+                                m, total_nodes, "gathered global", check_real_dtype=True
+                            )
+                        sp = _ir_adapters._lower_monitor(
+                            m,
+                            profile=profile,
+                            scope=ir.MonitorScope.Global,
+                            subnet_idx=0,
+                            mode_reduction=ir.ModeReduction.Sum,
+                            dt_fallback=dt0,
+                            rng_mode=rng_mode,
+                            subnet_hint=None,
+                        )
+                        sidx = _append_spec(sp)
+                        global_dispatch[mi] = ("single", sidx)
+                        has_strict_global = True
+                        has_gathered_windows = True
+                        continue
+
+                # Single-subnet regional complete windows (1-mode)
+                if is_window_cls and n_sn == 1 and self._n_modes_list[0] == 1:
+                    if not enable_native:
+                        raise NotImplementedError(
+                            "C++ regional complete windows require native monitor collection"
+                        )
+                    if (
+                        self._width != 1
+                        or kwargs.get("width", 1) != 1
+                        or self._K_list[0] != 1
+                        or float(subnets[0].scheme.dt) != dt0
+                    ):
+                        raise NotImplementedError(
+                            "C++ regional complete windows require width 1 and one source clock and mode"
+                        )
+                    _complete_window_istep(m, dt0)
+                    _checked_voi_list(
+                        m, self._n_voi_list[0], "regional complete windows"
+                    )
+                    if isinstance(m, SpatialAverage):
+                        _validate_spatial_mean_complete(
+                            m, self._n_nodes_list[0], "regional", check_real_dtype=False
+                        )
+                    sp = _ir_adapters._lower_monitor(
+                        m,
+                        profile=profile,
+                        scope=ir.MonitorScope.Global,
+                        subnet_idx=0,
+                        mode_reduction=ir.ModeReduction.Sum,
+                        dt_fallback=dt0,
+                        rng_mode=rng_mode,
+                        subnet_hint=subnets[0],
+                    )
+                    sidx = _append_spec(sp)
+                    global_dispatch[mi] = ("single", sidx)
+                    has_strict_global = True
+                    continue
+
+                # Bare Projection validation
+                if isinstance(m, Projection):
+                    if (
+                        getattr(m, "_gain", None) is None
+                        and getattr(m, "projection", None) is None
+                    ):
+                        raise ValueError(
+                            f"Projection monitor {type(m).__name__} has no gain matrix "
+                            "configured. Set the gain matrix before running (e.g. via "
+                            "config_for_sim or by setting m._gain directly)."
+                        )
+
+                # BoldRegionROI: always native v2 IR
+                if isinstance(m, BoldRegionROI) and _is_stock_v2_monitor(m):
+                    if n_sn == 1:
+                        sp = _ir_adapters._lower_monitor(
+                            m,
+                            profile=profile,
+                            scope=ir.MonitorScope.Global,
+                            subnet_idx=0,
+                            mode_reduction=ir.ModeReduction.Sum,
+                            dt_fallback=dt0,
+                            rng_mode=rng_mode,
+                            subnet_hint=subnets[0],
+                        )
+                        sidx = _append_spec(sp)
+                        global_dispatch[mi] = ("single", sidx)
+                    else:
+                        sidxs = []
+                        for si, sn_obj in enumerate(subnets):
+                            sp = _ir_adapters._lower_monitor(
+                                m,
+                                profile=profile,
+                                scope=ir.MonitorScope.Local,
+                                subnet_idx=si,
+                                mode_reduction=ir.ModeReduction.Sum,
+                                dt_fallback=float(sn_obj.scheme.dt),
+                                rng_mode=rng_mode,
+                                subnet_hint=sn_obj,
+                            )
+                            sidxs.append(_append_spec(sp))
+                        global_dispatch[mi] = ("per_sn", sidxs)
+                    continue
+
+                # Check whether this monitor can run natively on v2 IR
+                can_native = enable_native and _is_stock_v2_monitor(m)
+                if can_native and self._bold_states is not None:
+                    if isinstance(m, Bold) and any(
+                        k[0] == "bold" and k[1] == mi for k in self._bold_states
+                    ):
+                        can_native = False
+                    elif (
+                        isinstance(m, TemporalAverage)
+                        and not isinstance(m, AfferentCouplingTemporalAverage)
+                        and any(
+                            k[0] == "temporal_average" and k[1] == mi
+                            for k in self._bold_states
+                        )
+                    ):
+                        can_native = False
+
+                is_checked_bare_proj = (
+                    isinstance(m, Projection)
+                    and not isinstance(m, _REGIONAL_PROJECTION_MONITORS)
+                    and (
+                        has_bw_global
+                        or (
+                            should_merge
+                            and any(
+                                isinstance(om, (TemporalAverage, GlobalAverage, SpatialAverage))
+                                and not isinstance(om, AfferentCouplingTemporalAverage)
+                                and _is_stock_v2_monitor(om)
+                                for om in monitors
+                            )
+                        )
+                    )
+                )
+
+                if can_native and (
+                    isinstance(m, (GlobalAverage, SpatialAverage)) or is_checked_bare_proj
+                ):
+                    if should_merge or n_sn == 1:
+                        t_nodes = total_nodes if should_merge else self._n_nodes_list[0]
+                        sm_raw = getattr(m, "spatial_mean", None)
+                        if isinstance(m, SpatialAverage):
+                            if sm_raw is not None and (
+                                np.asarray(sm_raw).ndim != 2
+                                or np.asarray(sm_raw).shape[1] != t_nodes
+                            ):
+                                can_native = False
+                        elif isinstance(m, Projection):
+                            if np.asarray(m.gain).shape[1] != t_nodes:
+                                can_native = False
+                        if can_native:
+                            if isinstance(m, SpatialAverage) and sm_raw is None:
+                                sm_eye = np.eye(max(1, t_nodes), dtype=np.float32)
+                                sp = ir.MonitorSpec()
+                                sp.kind = ir.MonitorKind.SpatialAverage
+                                sp.scope = ir.MonitorScope.Global
+                                sp.subnet_idx = 0
+                                sp.period = float(m.period) if getattr(m, "period", None) else dt0
+                                sp.voi_indices = _ir_adapters._monitor_voi_indices(m)
+                                sp.sample_mode = ir.SampleMode.WindowAverage
+                                sp.mode_reduction = ir.ModeReduction.Sum
+                                sp.spatial_rows = int(sm_eye.shape[0])
+                                sp.spatial_cols = int(sm_eye.shape[1])
+                                sp.spatial_mean = sm_eye.ravel()
+                            else:
+                                sp = _ir_adapters._lower_monitor(
+                                    m,
+                                    profile=profile,
+                                    scope=ir.MonitorScope.Global,
+                                    subnet_idx=0,
+                                    mode_reduction=ir.ModeReduction.Sum,
+                                    dt_fallback=dt0,
+                                    rng_mode=rng_mode,
+                                    subnet_hint=subnets[0] if n_sn == 1 else None,
+                                )
+                            sidx = _append_spec(sp)
+                            global_dispatch[mi] = ("single", sidx)
+                            continue
+                    else:
+                        # Unmerged multi-subnet GlobalAverage / SpatialAverage / Projection
+                        if isinstance(m, SpatialAverage):
+                            sm_raw = getattr(m, "spatial_mean", None)
+                            if sm_raw is not None:
+                                sm_arr = np.asarray(sm_raw)
+                                if sm_arr.ndim != 2 or not all(
+                                    nn == sm_arr.shape[1] for nn in self._n_nodes_list
+                                ):
+                                    can_native = False
+                        elif isinstance(m, Projection):
+                            g_cols = np.asarray(m.gain).shape[1]
+                            if not all(nn == g_cols for nn in self._n_nodes_list):
+                                can_native = False
+                        if can_native and same_dt:
+                            sidxs = []
+                            for si, sn_obj in enumerate(subnets):
+                                if isinstance(m, SpatialAverage) and getattr(m, "spatial_mean", None) is None:
+                                    sm_eye = np.eye(max(1, self._n_nodes_list[si]), dtype=np.float32)
+                                    sp = ir.MonitorSpec()
+                                    sp.kind = ir.MonitorKind.SpatialAverage
+                                    sp.scope = ir.MonitorScope.Local
+                                    sp.subnet_idx = si
+                                    sp.period = float(m.period) if getattr(m, "period", None) else dt0
+                                    sp.voi_indices = _ir_adapters._monitor_voi_indices(m)
+                                    sp.sample_mode = ir.SampleMode.WindowAverage
+                                    sp.mode_reduction = ir.ModeReduction.Sum
+                                    sp.spatial_rows = int(sm_eye.shape[0])
+                                    sp.spatial_cols = int(sm_eye.shape[1])
+                                    sp.spatial_mean = sm_eye.ravel()
+                                else:
+                                    sp = _ir_adapters._lower_monitor(
+                                        m,
+                                        profile=profile,
+                                        scope=ir.MonitorScope.Local,
+                                        subnet_idx=si,
+                                        mode_reduction=ir.ModeReduction.Sum,
+                                        dt_fallback=dt0,
+                                        rng_mode=rng_mode,
+                                        subnet_hint=sn_obj,
+                                    )
+                                sidxs.append(_append_spec(sp))
+                            global_dispatch[mi] = ("per_sn", sidxs)
+                            continue
+                        elif can_native and not same_dt and isinstance(m, SpatialAverage) and getattr(m, "spatial_mean", None) is None and can_global_state:
+                            # Identity spatial_mean on multi-dt unmerged: equivalent to master-grid TemporalAverage sliced per subnet
+                            sp = ir.MonitorSpec()
+                            sp.kind = ir.MonitorKind.TemporalAverage
+                            sp.scope = ir.MonitorScope.Global
+                            sp.subnet_idx = 0
+                            sp.period = float(m.period) if getattr(m, "period", None) else dt0
+                            sp.voi_indices = _ir_adapters._monitor_voi_indices(m)
+                            sp.sample_mode = ir.SampleMode.WindowAverage
+                            sp.mode_reduction = ir.ModeReduction.Sum
+                            sidx = _append_spec(sp)
+                            global_dispatch[mi] = ("global_slice", sidx)
+                            continue
+                        else:
+                            can_native = False
+
+                if can_native and isinstance(m, Projection) and not isinstance(m, _REGIONAL_PROJECTION_MONITORS):
+                    # Bare Projection stays on legacy host _apply_monitors route (EEG/MEG/iEEG are native above).
+                    can_native = False
+
+                if can_native:
+                    is_aff = isinstance(m, (AfferentCoupling, AfferentCouplingTemporalAverage))
+                    is_bold_m = isinstance(m, Bold) and not isinstance(m, BoldRegionROI)
+                    m_mode_red = (
+                        ir.ModeReduction.Preserve
+                        if is_aff
+                        else ir.ModeReduction.Sum
+                    )
+                    if same_dt or n_sn == 1:
+                        sidxs = []
+                        for si, sn_obj in enumerate(subnets):
+                            sp = _ir_adapters._lower_monitor(
+                                m,
+                                profile=profile,
+                                scope=ir.MonitorScope.Local,
+                                subnet_idx=si,
+                                mode_reduction=m_mode_red,
+                                dt_fallback=dt0,
+                                rng_mode=rng_mode,
+                                subnet_hint=sn_obj,
+                            )
+                            sidxs.append(_append_spec(sp, is_bold_global=is_bold_m))
+                        global_dispatch[mi] = ("per_sn", sidxs)
+                    elif (is_aff and can_global_cvar) or (not is_aff and can_global_state):
+                        # Multi-dt per-subnet monitor on master clock dt0:
+                        # execute once as Global (cadence_K=1) and slice back per subnet.
+                        sp = _ir_adapters._lower_monitor(
+                            m,
+                            profile=profile,
+                            scope=ir.MonitorScope.Global,
+                            subnet_idx=0,
+                            mode_reduction=m_mode_red,
+                            dt_fallback=dt0,
+                            rng_mode=rng_mode,
+                            subnet_hint=None,
+                        )
+                        sidx = _append_spec(sp, is_bold_global=is_bold_m)
+                        global_dispatch[mi] = ("global_slice", sidx)
+                    elif isinstance(m, (Raw, RawVoi, AfferentCoupling)) and not isinstance(
+                        m, AfferentCouplingTemporalAverage
+                    ):
+                        # Heterogeneous multi-dt point Raw/Afferent: Local + ZOH expand
+                        sidxs = []
+                        for si, sn_obj in enumerate(subnets):
+                            sp = _ir_adapters._lower_monitor(
+                                m,
+                                profile=profile,
+                                scope=ir.MonitorScope.Local,
+                                subnet_idx=si,
+                                mode_reduction=ir.ModeReduction.Preserve,
+                                dt_fallback=float(sn_obj.scheme.dt),
+                                rng_mode=rng_mode,
+                                subnet_hint=sn_obj,
+                            )
+                            sidxs.append(_append_spec(sp))
+                        global_dispatch[mi] = ("local_zoh", sidxs)
+                    else:
+                        # Heterogeneous multi-dt periodic monitor: Python fallback on master-grid ZOH Raw
+                        py_global_indices.add(mi)
+                        global_dispatch[mi] = ("python", None)
+                        if is_bold_m:
+                            has_py_bold = True
+                        if isinstance(m, TemporalAverage):
+                            has_py_tavg = True
+                else:
+                    py_global_indices.add(mi)
+                    global_dispatch[mi] = ("python", None)
+                    if isinstance(m, Bold):
+                        has_py_bold = True
+                    if isinstance(m, TemporalAverage):
+                        has_py_tavg = True
+
+            # Checked global Projection companion enforcement (BW or co-clock gathered windows)
+            checked_proj_companions = bool(
+                has_bw_global or (has_gathered_windows and should_merge)
+            )
+            if checked_proj_companions:
+                checked_proj_key = (
+                    "bw_projection_identities"
+                    if has_bw_global
+                    else "coclock_projection_identities"
+                )
+                for mi, m in enumerate(monitors):
+                    if isinstance(m, Projection) and not isinstance(m, _REGIONAL_PROJECTION_MONITORS):
+                        if getattr(m, "obsnoise", None) is not None:
+                            raise NotImplementedError(
+                                "C++ checked global Projection companions require obsnoise=None"
+                            )
+                        checked_proj_identities[mi] = _projection_companion_identity(
+                            m, dt0, self._n_voi_list[0]
+                        )
+
+        # Resolve effective chunk_size and validate monitors vs chunk_size
+        eff_chunk_size = chunk_size
+        if eff_chunk_size is None:
+            if has_bw_global and monitors is not None:
+                companions = [m for m in monitors if not isinstance(m, BalloonWindkessel)]
+                if companions:
+                    eff_chunk_size = _compute_chunk_size(companions, dt0)
+                else:
+                    bw_isteps = [
+                        m._output_ticks(dt0)
+                        for m in monitors
+                        if isinstance(m, BalloonWindkessel)
+                    ]
+                    eff_chunk_size = min(nstep or 1, *bw_isteps)
+            else:
+                eff_chunk_size = (
+                    _compute_chunk_size(monitors, dt0) if monitors is not None else 1
+                )
+        if monitors is not None:
+            self._backend._validate_monitors(monitors, eff_chunk_size)
+
+        # ---- 2. Plan per-subnet Recorder monitors ----
+        if sn_mons_map is not None:
+            for si, sn in enumerate(subnets):
+                sn_dt = float(sn.scheme.dt)
+                for ri, rm in enumerate(sn_mons_map.get(sn.name, ())):
+                    if isinstance(rm, ir.MonitorSpec):
+                        sidx = _append_spec(rm)
+                        local_dispatch[sn.name][ri] = sidx
+                        continue
+
+                    if isinstance(rm, BalloonWindkessel):
+                        if not enable_native:
+                            raise NotImplementedError(
+                                "BalloonWindkessel requires native monitor collection for local Recorders"
+                            )
+                        if self._width not in (1, 4, 8, 16):
+                            raise NotImplementedError(
+                                "BalloonWindkessel local Recorders require one of the SIMD widths 1, 4, 8 or 16"
+                            )
+                        if self._n_modes_list[si] != 1:
+                            raise NotImplementedError(
+                                "BalloonWindkessel local Recorders require one source mode"
+                            )
+                        rm._output_ticks(sn_dt)
+                        voi = getattr(rm, "variables_of_interest", None)
+                        if (
+                            voi is None
+                            or np.shape(voi) != (1,)
+                            or np.asarray(voi).dtype.kind not in "iu"
+                            or not 0 <= int(voi[0]) < self._n_voi_list[si]
+                        ):
+                            raise ValueError(
+                                "BalloonWindkessel local Recorders require exactly one valid observed VOI index"
+                            )
+                        baseline = getattr(rm, "drive_baseline", None)
+                        scale = getattr(rm, "drive_scale", None)
+                        if (
+                            baseline is None
+                            or scale is None
+                            or not np.isfinite(baseline)
+                            or not np.isfinite(scale)
+                        ):
+                            raise ValueError(
+                                "BalloonWindkessel local Recorders require explicit finite "
+                                "drive_baseline and drive_scale"
+                            )
+                        sp = _ir_adapters._lower_monitor(
+                            rm,
+                            profile=profile,
+                            scope=ir.MonitorScope.Local,
+                            subnet_idx=si,
+                            mode_reduction=ir.ModeReduction.Sum,
+                            dt_fallback=sn_dt,
+                            rng_mode=rng_mode,
+                            subnet_hint=sn,
+                        )
+                        sidx = _append_spec(sp)
+                        local_dispatch[sn.name][ri] = sidx
+                        has_strict_local = True
+                        continue
+
+                    if (
+                        isinstance(rm, (TemporalAverage, GlobalAverage, SpatialAverage))
+                        and not isinstance(rm, AfferentCouplingTemporalAverage)
+                        and _is_stock_v2_monitor(rm)
+                    ):
+                        if not enable_native or self._width != 1 or self._n_modes_list[si] != 1:
+                            raise NotImplementedError(
+                                "C++ Recorder complete windows require native collection, width 1 and one source mode"
+                            )
+                        _complete_window_istep(rm, sn_dt, scope="Recorder")
+                        _checked_voi_list(rm, self._n_voi_list[si], "Recorder complete windows")
+                        if isinstance(rm, SpatialAverage):
+                            _validate_spatial_mean_complete(
+                                rm, self._n_nodes_list[si], "Recorder", check_real_dtype=True
+                            )
+                        sp = _ir_adapters._lower_monitor(
+                            rm,
+                            profile=profile,
+                            scope=ir.MonitorScope.Local,
+                            subnet_idx=si,
+                            mode_reduction=ir.ModeReduction.Sum,
+                            dt_fallback=sn_dt,
+                            rng_mode=rng_mode,
+                            subnet_hint=sn,
+                        )
+                        sidx = _append_spec(sp)
+                        local_dispatch[sn.name][ri] = sidx
+                        has_strict_local = True
+                        continue
+
+                    if enable_native and _is_stock_v2_monitor(rm):
+                        sp = _ir_adapters._lower_monitor(
+                            rm,
+                            profile=profile,
+                            scope=ir.MonitorScope.Local,
+                            subnet_idx=si,
+                            mode_reduction=ir.ModeReduction.Sum,
+                            dt_fallback=sn_dt,
+                            rng_mode=rng_mode,
+                            subnet_hint=sn,
+                        )
+                        sidx = _append_spec(sp)
+                        local_dispatch[sn.name][ri] = sidx
+                    else:
+                        sn_py_fallbacks[sn.name].append((ri, rm))
+                        need_py_sn_tavg = True
+                        if isinstance(rm, AfferentCoupling):
+                            need_py_sn_ctavg = True
+
+        # ---- 3. Plan raw state / coupling streams (monitors=None OR Python fallbacks) ----
+        need_raw = (
+            (monitors is None and subnet_monitors is None)
+            or bool(py_global_indices)
+            or need_py_sn_tavg
+        )
+        need_ctavg = (
+            (monitors is None and subnet_monitors is None)
+            or bool(py_global_indices)
+            or need_py_sn_ctavg
+        )
+
+        raw_state_plan = None   # ("local", [idx...]) | ("global_slice", idx) | ("local_zoh", [idx...])
+        raw_coup_plan = None
+        if need_raw:
+            if same_dt or n_sn == 1:
+                sidxs = []
+                for si in range(n_sn):
+                    sp = ir.MonitorSpec()
+                    sp.kind = ir.MonitorKind.Raw
+                    sp.scope = ir.MonitorScope.Local
+                    sp.subnet_idx = si
+                    sp.sample_mode = ir.SampleMode.Point
+                    sp.mode_reduction = ir.ModeReduction.Sum
+                    sp.hybrid_legacy_timestamps = True
+                    sidxs.append(_append_spec(sp))
+                raw_state_plan = ("local", sidxs)
+            elif can_global_state:
+                sp = ir.MonitorSpec()
+                sp.kind = ir.MonitorKind.Raw
+                sp.scope = ir.MonitorScope.Global
+                sp.subnet_idx = 0
+                sp.sample_mode = ir.SampleMode.Point
+                sp.mode_reduction = ir.ModeReduction.Sum
+                sp.hybrid_legacy_timestamps = True
+                raw_state_plan = ("global_slice", _append_spec(sp))
+            else:
+                sidxs = []
+                for si in range(n_sn):
+                    sp = ir.MonitorSpec()
+                    sp.kind = ir.MonitorKind.Raw
+                    sp.scope = ir.MonitorScope.Local
+                    sp.subnet_idx = si
+                    sp.sample_mode = ir.SampleMode.Point
+                    sp.mode_reduction = ir.ModeReduction.Sum
+                    sp.hybrid_legacy_timestamps = True
+                    sidxs.append(_append_spec(sp))
+                raw_state_plan = ("local_zoh", sidxs)
+
+        if need_ctavg:
+            if same_dt or n_sn == 1:
+                sidxs = []
+                for si in range(n_sn):
+                    sp = ir.MonitorSpec()
+                    sp.kind = ir.MonitorKind.AfferentCoupling
+                    sp.scope = ir.MonitorScope.Local
+                    sp.subnet_idx = si
+                    sp.sample_mode = ir.SampleMode.Point
+                    sp.mode_reduction = ir.ModeReduction.Preserve
+                    sp.post_step = False
+                    sp.hybrid_legacy_timestamps = True
+                    sidxs.append(_append_spec(sp))
+                raw_coup_plan = ("local", sidxs)
+            elif can_global_cvar:
+                sp = ir.MonitorSpec()
+                sp.kind = ir.MonitorKind.AfferentCoupling
+                sp.scope = ir.MonitorScope.Global
+                sp.subnet_idx = 0
+                sp.sample_mode = ir.SampleMode.Point
+                sp.mode_reduction = ir.ModeReduction.Preserve
+                sp.post_step = False
+                sp.hybrid_legacy_timestamps = True
+                raw_coup_plan = ("global_slice", _append_spec(sp))
+            else:
+                sidxs = []
+                for si in range(n_sn):
+                    sp = ir.MonitorSpec()
+                    sp.kind = ir.MonitorKind.AfferentCoupling
+                    sp.scope = ir.MonitorScope.Local
+                    sp.subnet_idx = si
+                    sp.sample_mode = ir.SampleMode.Point
+                    sp.mode_reduction = ir.ModeReduction.Preserve
+                    sp.post_step = False
+                    sp.hybrid_legacy_timestamps = True
+                    sidxs.append(_append_spec(sp))
+                raw_coup_plan = ("local_zoh", sidxs)
+
+        return {
+            "ir_specs": ir_specs,
+            "sn_mons_map": sn_mons_map,
+            "global_dispatch": global_dispatch,
+            "local_dispatch": local_dispatch,
+            "py_global_indices": py_global_indices,
+            "sn_py_fallbacks": sn_py_fallbacks,
+            "has_py_bold": has_py_bold,
+            "has_py_tavg": has_py_tavg,
+            "need_py_sn_tavg": need_py_sn_tavg,
+            "need_py_sn_ctavg": need_py_sn_ctavg,
+            "need_raw": need_raw,
+            "need_ctavg": need_ctavg,
+            "raw_state_plan": raw_state_plan,
+            "raw_coup_plan": raw_coup_plan,
+            "chunk_size": int(eff_chunk_size) if eff_chunk_size else 1,
+            "gather_has_idx": gather_has_idx,
+            "has_strict_global": has_strict_global,
+            "has_strict_global_bw": has_strict_global_bw,
+            "has_strict_local": has_strict_local,
+            "checked_proj_identities": checked_proj_identities,
+            "checked_proj_key": checked_proj_key,
+            "bold_spec_slots": tuple(bold_spec_slots),
+        }
+
+    def _normalize_initial_states_w1(self, initial_states) -> List[np.ndarray]:
+        """Normalize per-subnet initial states to ``(n_svar, n_nodes, n_modes)`` float32."""
+        out: List[np.ndarray] = []
+        for si in range(len(self._subnet_names)):
+            shape = (self._n_svar_list[si], self._n_nodes_list[si], self._n_modes_list[si])
+            if initial_states is not None and si < len(initial_states) and initial_states[si] is not None:
+                arr = np.ascontiguousarray(initial_states[si], dtype=np.float32)
+                if arr.ndim == 4 and arr.shape[-1] == 1:
+                    arr = arr[..., 0]
+                out.append(np.ascontiguousarray(arr.reshape(shape), dtype=np.float32))
+            else:
+                out.append(np.zeros(shape, dtype=np.float32))
+        return out
+
+    def _normalize_initial_states_wide(self, initial_states):
+        """Normalize per-subnet initial states for ``width > 1``.
+
+        Returns ``(sweep_ics, per_lane_ics, all_lanes_identical)``.
+        """
+        W = self._width
+        sweep_ics = []
+        per_lane_ics = [[] for _ in range(W)]
+        all_identical = True
+        for si in range(len(self._subnet_names)):
+            shape = (self._n_svar_list[si], self._n_nodes_list[si], self._n_modes_list[si])
+            if initial_states is not None and si < len(initial_states) and initial_states[si] is not None:
+                arr = np.ascontiguousarray(initial_states[si], dtype=np.float32)
+                if arr.ndim == 4 and arr.shape == shape + (W,):
+                    # Trailing width axis -> move lane axis to front for SweepConfig
+                    sw_arr = np.ascontiguousarray(np.moveaxis(arr, -1, 0), dtype=np.float32)
+                    sweep_ics.append(sw_arr)
+                    for lane in range(W):
+                        per_lane_ics[lane].append(np.ascontiguousarray(arr[..., lane], dtype=np.float32))
+                        if lane > 0 and not np.array_equal(arr[..., lane], arr[..., 0]):
+                            all_identical = False
+                else:
+                    base = np.ascontiguousarray(arr.reshape(shape), dtype=np.float32)
+                    sweep_ics.append(base)
+                    for lane in range(W):
+                        per_lane_ics[lane].append(base)
+            else:
+                base = np.zeros(shape, dtype=np.float32)
+                sweep_ics.append(base)
+                for lane in range(W):
+                    per_lane_ics[lane].append(base)
+        return sweep_ics, per_lane_ics, all_identical
+
+    @staticmethod
+    def _wrap_progress(progress):
+        if progress is None or progress is False or not callable(progress):
+            return None
+
+        def _cb(done, total, cur_t):
+            try:
+                res = progress(done, total, cur_t)
+            except TypeError:
+                try:
+                    res = progress(done, total)
+                except TypeError:
+                    res = progress(done)
+            if isinstance(res, bool) and not res:
+                return False
+            return True
+
+        return _cb
+
+    def _run_ir_runner(
+        self,
+        runner,
+        compiled_net,
+        nstep: int,
+        rng_mode: str,
+        *,
+        resuming: bool,
+        x0_list: Optional[List[np.ndarray]],
+        seed: Optional[int],
+        progress,
+    ):
+        """Seed RNG (if fresh numpy run), advance ``IrRunner``, and sync RNG back."""
+        from . import ir_adapters as _ir_adapters
+        from tvb.simulator import integrators as tvb_integ
+
+        if not resuming and x0_list is not None:
+            for si, x0 in enumerate(x0_list):
+                runner.set_initial_state(si, x0)
+
+        if not resuming and self._has_stochastic and rng_mode == "numpy":
+            for si, sn in enumerate(self._network_set.subnets):
+                if isinstance(sn.scheme, tvb_integ.IntegratorStochastic):
+                    nz = getattr(sn.scheme, "noise", None)
+                    if nz is None:
+                        continue
+                    if seed is not None:
+                        rs = np.random.RandomState(int(seed) + si)
+                        runner.set_mt_state(si, _ir_adapters._extract_mt_state(rs))
+                    else:
+                        rs = getattr(nz, "random_stream", None)
+                        if rs is not None:
+                            runner.set_mt_state(si, _ir_adapters._extract_mt_state(rs))
+                    ntau = float(np.asarray(getattr(nz, "ntau", 0.0)).ravel()[0])
+                    if ntau > 0.0:
+                        eta = getattr(nz, "_eta", None)
+                        if eta is not None:
+                            runner.set_ou_eta(si, np.ascontiguousarray(eta, dtype=np.float64).ravel())
+
+        cb = self._wrap_progress(progress)
+        try:
+            if cb is not None and int(nstep) > 0:
+                runner.advance(int(nstep), cb)
+                raw_streams = runner.drain()
+            else:
+                raw_streams = runner.run(int(nstep))
+        finally:
+            if not (hasattr(runner, "has_terminal_error") and runner.has_terminal_error()):
+                if self._has_stochastic and rng_mode == "numpy":
+                    for si, sn in enumerate(self._network_set.subnets):
+                        if isinstance(sn.scheme, tvb_integ.IntegratorStochastic):
+                            _ir_adapters._sync_noise_from_runner(
+                                getattr(sn.scheme, "noise", None),
+                                runner,
+                                si,
+                                compiled_net.subnets[si],
+                                sn.model,
+                                sync_mt=(seed is None),
+                            )
+        return raw_streams
+
+    def _unpack_outputs(
+        self,
+        *,
+        plan_info: dict,
+        raw_streams: list,
+        monitors: Optional[list],
+        nstep: int,
+        step_offset: int,
+        x_start_list: List[np.ndarray],
+        is_wide: bool = False,
+    ):
+        """Unpack C++ IR monitor streams + Python fallbacks into exact public return shapes."""
+        from . import ir_adapters as _ir_adapters
+        from tvb.simulator.monitors import (
+            AfferentCoupling,
+            Bold,
+            BoldRegionROI,
+            Raw,
+            SubSample,
+        )
+
+        ir = _cpp_hybrid.ir
+        profile = ir.ScientificProfile.HybridLegacy
+        n_sn = len(self._subnet_names)
+        dt0 = self._dt0
+        ir_specs = plan_info["ir_specs"]
+        gather_has_idx = plan_info["gather_has_idx"]
+
+        def _as_stream(idx: int):
+            t_arr, d_arr = raw_streams[idx]
+            return np.asarray(t_arr, dtype=np.float64), np.asarray(d_arr, dtype=np.float32)
+
+        def _zoh_local(idx: int, si: int, is_state_raw: bool):
+            t_np, d_np = _as_stream(idx)
+            K_j = self._K_list[si]
+            if K_j > 1 and int(nstep) > 0:
+                ms = ir_specs[idx]
+                init_obs = None
+                if is_state_raw:
+                    init_obs = _ir_adapters._compute_init_voi_obs(
+                        x_start_list[si],
+                        self._voi_specs[si],
+                        ms.mode_reduction,
+                        ms.voi_indices,
+                    )
+                    if is_wide and d_np.ndim == 4:
+                        init_obs = np.broadcast_to(
+                            init_obs[..., 0:1],
+                            init_obs.shape[:2] + (d_np.shape[-1],),
+                        )
+                t_np, d_np = _ir_adapters._zoh_expand_trace(
+                    t_np,
+                    d_np,
+                    K=K_j,
+                    nstep=int(nstep),
+                    dt0=dt0,
+                    profile=profile,
+                    time_axis=0,
+                    init_obs=init_obs,
+                    is_point_raw=True,
+                    step_offset=int(step_offset),
+                )
+            return t_np, d_np
+
+        # 1. Build raw per-subnet (times, tavg, ctavg) if collected
+        raw_outputs = None
+        if plan_info["need_raw"]:
+            raw_state_plan = plan_info["raw_state_plan"]
+            raw_coup_plan = plan_info["raw_coup_plan"]
+            state_per_sn = []
+            if raw_state_plan[0] == "local":
+                for sidx in raw_state_plan[1]:
+                    state_per_sn.append(_as_stream(sidx))
+            elif raw_state_plan[0] == "global_slice":
+                t_g, d_g = _as_stream(raw_state_plan[1])
+                for d_sub in self._slice_global_per_subnet(d_g, gather_has_idx):
+                    state_per_sn.append((t_g.copy(), d_sub))
+            else:  # local_zoh
+                for si, sidx in enumerate(raw_state_plan[1]):
+                    state_per_sn.append(_zoh_local(sidx, si, is_state_raw=True))
+
+            coup_per_sn = [None] * n_sn
+            if plan_info["need_ctavg"] and raw_coup_plan is not None:
+                if raw_coup_plan[0] == "local":
+                    for si, sidx in enumerate(raw_coup_plan[1]):
+                        coup_per_sn[si] = _as_stream(sidx)[1]
+                elif raw_coup_plan[0] == "global_slice":
+                    _, d_g = _as_stream(raw_coup_plan[1])
+                    coup_per_sn = self._slice_global_per_subnet(d_g, gather_has_idx)
+                else:  # local_zoh
+                    for si, sidx in enumerate(raw_coup_plan[1]):
+                        coup_per_sn[si] = _zoh_local(sidx, si, is_state_raw=False)[1]
+
+            raw_outputs = []
+            for si in range(n_sn):
+                t_s, y_s = state_per_sn[si]
+                c_s = coup_per_sn[si]
+                raw_outputs.append((t_s, y_s, c_s))
+
+        # 2. Assemble per-subnet Recorder results
+        sn_mons_map = plan_info["sn_mons_map"]
+        subnet_results = None
+        if sn_mons_map is not None:
+            subnet_results = {}
+            for si, sname in enumerate(self._subnet_names):
+                total_r = len(sn_mons_map.get(sname, ()))
+                res_list = [None] * total_r
+                for ri, sidx in plan_info["local_dispatch"][sname].items():
+                    res_list[ri] = _as_stream(sidx)
+                if plan_info["sn_py_fallbacks"][sname]:
+                    _, tavg_s, ctavg_s = raw_outputs[si]
+                    k_j = self._K_list[si]
+                    sn_dt = float(self._network_set.subnets[si].scheme.dt)
+                    for ri, rm in plan_info["sn_py_fallbacks"][sname]:
+                        mon_inst = copy.deepcopy(rm)
+                        if hasattr(mon_inst, "_config_dt"):
+                            mon_inst._config_dt(sn_dt)
+                        if hasattr(mon_inst, "compute_hrf"):
+                            mon_inst.compute_hrf()
+                        src_arr = ctavg_s if isinstance(mon_inst, AfferentCoupling) else tavg_s
+                        if hasattr(mon_inst, "_config_stock"):
+                            voi_attr = getattr(mon_inst, "variables_of_interest", None)
+                            if voi_attr is None or np.asarray(voi_attr).size == 0:
+                                mon_inst.voi = np.arange(src_arr.shape[1], dtype=int)
+                            else:
+                                mon_inst.voi = np.asarray(voi_attr, dtype=int)
+                            mon_inst._config_stock(*src_arr.shape[1:])
+                        elif getattr(mon_inst, "voi", None) is None:
+                            voi_a = getattr(mon_inst, "variables_of_interest", None)
+                            mon_inst.voi = (
+                                np.asarray(voi_a, dtype=int)
+                                if voi_a is not None and np.asarray(voi_a).size > 0
+                                else np.arange(src_arr.shape[1], dtype=int)
+                            )
+                        ts_l, ds_l = [], []
+                        for step1 in range(1, int(nstep) + 1):
+                            abs_tick = int(step_offset) + step1
+                            if abs_tick % k_j != 0:
+                                continue
+                            sn_step = abs_tick // k_j
+                            ty = mon_inst.sample(sn_step, src_arr[step1 - 1])
+                            if ty is not None:
+                                ts_l.append(ty[0])
+                                ds_l.append(ty[1])
+                        if ts_l:
+                            res_list[ri] = (
+                                np.asarray(ts_l, dtype=np.float64),
+                                np.stack(ds_l).astype(np.float32),
+                            )
+                        else:
+                            res_list[ri] = (
+                                np.zeros(0, dtype=np.float64),
+                                np.empty((0,) + src_arr.shape[1:], dtype=np.float32),
+                            )
+                subnet_results[sname] = res_list
+
+        # 3. Assemble global monitor outputs
+        if monitors is None:
+            if sn_mons_map is not None:
+                return [], subnet_results
+            cs = plan_info["chunk_size"]
+            if cs > 1 and int(nstep) > 0:
+                raw_outputs = _aggregate_raw_outputs(raw_outputs, cs)
+            return raw_outputs, subnet_results
+
+        if len(monitors) == 0:
+            return [], subnet_results
+
+        kernel_streams = {}
+        for mi, (mode, payload) in plan_info["global_dispatch"].items():
+            if mode == "single":
+                kernel_streams[mi] = [_as_stream(payload)]
+            elif mode == "per_sn":
+                kernel_streams[mi] = [_as_stream(sidx) for sidx in payload]
+            elif mode == "global_slice":
+                t_g, d_g = _as_stream(payload)
+                kernel_streams[mi] = [
+                    (t_g.copy(), d_sub)
+                    for d_sub in self._slice_global_per_subnet(d_g, gather_has_idx)
+                ]
+            elif mode == "local_zoh":
+                m_obj = monitors[mi]
+                is_st = not isinstance(m_obj, AfferentCoupling)
+                kernel_streams[mi] = [
+                    _zoh_local(sidx, si, is_state_raw=is_st)
+                    for si, sidx in enumerate(payload)
+                ]
+
+        py_global_indices = plan_info["py_global_indices"]
+        if not py_global_indices:
+            all_shortcut = all(
+                isinstance(m, (Raw, SubSample, Bold))
+                and not isinstance(m, (AfferentCoupling, BoldRegionROI))
+                and _is_stock_v2_monitor(m)
+                for m in monitors
+            )
+            if all_shortcut:
+                dummy_raw = [
+                    (
+                        np.empty(0, dtype=np.float64),
+                        np.empty((0,), dtype=np.float32),
+                        np.empty((0,), dtype=np.float32),
+                    )
+                    for _ in self._subnet_names
+                ]
+                outputs = _apply_monitors(
+                    dummy_raw,
+                    monitors,
+                    dt0,
+                    chunk_size=plan_info["chunk_size"],
+                    monitor_data=None,
+                    subnet_infos=self._analysis.subnets,
+                    bold_states=self._bold_states,
+                    kernel_streams=kernel_streams or None,
+                )
+                return outputs, subnet_results
+            return [kernel_streams[mi] for mi in range(len(monitors))], subnet_results
+
+        # Python fallback assembly (with optional custom Python Monitor subclasses)
+        from tvb.simulator.monitors import (
+            GlobalAverage,
+            Projection,
+            SpatialAverage,
+            TemporalAverage,
+        )
+
+        _apply_known_types = (
+            Raw,
+            SubSample,
+            TemporalAverage,
+            GlobalAverage,
+            SpatialAverage,
+            AfferentCoupling,
+            Projection,
+            Bold,
+        )
+
+        bold_raw_outputs = raw_outputs if plan_info["has_py_bold"] else None
+        temporal_raw_outputs = raw_outputs if plan_info["has_py_tavg"] else None
+        agg_raw = raw_outputs
+        if plan_info["chunk_size"] > 1 and int(nstep) > 0:
+            agg_raw = _aggregate_raw_outputs(raw_outputs, plan_info["chunk_size"])
+
+        custom_py_indices = set()
+        proxy_mons = []
+        for mi, m in enumerate(monitors):
+            if mi in kernel_streams:
+                if (
+                    isinstance(m, (Raw, SubSample, Bold))
+                    and not isinstance(m, (AfferentCoupling, BoldRegionROI))
+                    and _is_stock_v2_monitor(m)
+                ):
+                    proxy_mons.append(m)
+                else:
+                    proxy_mons.append(Raw())
+            elif isinstance(m, _apply_known_types) and _is_stock_v2_monitor(m):
+                proxy_mons.append(m)
+            else:
+                custom_py_indices.add(mi)
+                proxy_mons.append(Raw())
+
+        host_shortcuts = {
+            mi: stream
+            for mi, stream in kernel_streams.items()
+            if len(stream) == n_sn
+        }
+        outputs = _apply_monitors(
+            agg_raw,
+            proxy_mons,
+            dt0,
+            chunk_size=plan_info["chunk_size"],
+            monitor_data=None,
+            subnet_infos=self._analysis.subnets,
+            bold_states=self._bold_states,
+            bold_raw_outputs=bold_raw_outputs,
+            temporal_raw_outputs=temporal_raw_outputs,
+            kernel_streams=host_shortcuts or None,
+        )
+        for mi, stream in kernel_streams.items():
+            outputs[mi] = stream
+
+        # Drive any custom Python Monitor subclasses directly on step-1 raw outputs
+        if custom_py_indices:
+            if self._bold_states is None:
+                self._bold_states = {}
+            for mi in sorted(custom_py_indices):
+                m = monitors[mi]
+                per_sn_out = []
+                for si, (_, data_s, ctavg_s) in enumerate(raw_outputs):
+                    state_key = ("custom_py", mi, si)
+                    runtime = self._bold_states.get(state_key)
+                    src_arr = ctavg_s if isinstance(m, AfferentCoupling) else data_s
+                    if runtime is None:
+                        mon_inst = copy.deepcopy(m)
+                        if hasattr(mon_inst, "_config_dt"):
+                            mon_inst._config_dt(dt0)
+                        if hasattr(mon_inst, "compute_hrf"):
+                            mon_inst.compute_hrf()
+                        voi_a = getattr(mon_inst, "variables_of_interest", None)
+                        if hasattr(mon_inst, "_config_stock"):
+                            mon_inst.voi = (
+                                np.asarray(voi_a, dtype=int)
+                                if voi_a is not None and np.asarray(voi_a).size > 0
+                                else np.arange(src_arr.shape[1], dtype=int)
+                            )
+                            mon_inst._config_stock(*src_arr.shape[1:])
+                        elif getattr(mon_inst, "voi", None) is None:
+                            mon_inst.voi = (
+                                np.asarray(voi_a, dtype=int)
+                                if voi_a is not None and np.asarray(voi_a).size > 0
+                                else np.arange(src_arr.shape[1], dtype=int)
+                            )
+                        runtime = {"monitor": mon_inst, "step": int(step_offset)}
+                        self._bold_states[state_key] = runtime
+                    else:
+                        mon_inst = runtime["monitor"]
+                    ts_l, ds_l = [], []
+                    for step_idx, row in enumerate(src_arr, start=runtime["step"] + 1):
+                        res_s = mon_inst.sample(step_idx, row)
+                        if res_s is not None:
+                            ts_l.append(res_s[0])
+                            ds_l.append(res_s[1])
+                    runtime["step"] += len(src_arr)
+                    if ts_l:
+                        per_sn_out.append((
+                            np.asarray(ts_l, dtype=np.float64),
+                            np.stack(ds_l).astype(np.float32),
+                        ))
+                    else:
+                        per_sn_out.append((
+                            np.zeros(0, dtype=np.float64),
+                            np.empty((0,) + src_arr.shape[1:], dtype=np.float32),
+                        ))
+                outputs[mi] = per_sn_out
+
+        return outputs, subnet_results
+
+    def _build_monitor_sig(self, compiled_net, mon_plan, plan_info: dict) -> dict:
+        """Build canonical snapshot monitor signature for strict resume verification."""
+        return {
+            "plan_hash": int(mon_plan.plan_hash),
+            "network_hash": int(compiled_net.network_hash),
+            "has_strict_global": bool(plan_info["has_strict_global"]),
+            "has_strict_global_bw": bool(plan_info["has_strict_global_bw"]),
+            "has_strict_local": bool(plan_info["has_strict_local"]),
+            "checked_proj_key": plan_info["checked_proj_key"],
+            "checked_proj_identities": dict(plan_info["checked_proj_identities"]),
+            "subnet_voi_terms": [list(v) for v in self._voi_term_names],
+        }
 
     def run(
         self,
@@ -300,97 +2098,164 @@ class CompiledCppSim:
         _resuming: bool = False,
         rng_mode: str = "numpy",
         subnet_monitors: Optional[dict] = None,
+        *,
+        progress=None,
+        seed: Optional[int] = None,
+        noise_seeds: Optional[np.ndarray] = None,
         **kwargs,
     ):
-        """Run the simulation for *nstep* steps.
+        """Run the simulation for *nstep* master steps on the v2 IR engine.
 
-        With no monitors returns a list
-        per subnetwork of ``(times, data, ctavg)``.  With monitors returns
-        ``list[monitor][subnetwork]`` of ``(times, data)``.
-        When *subnet_monitors* is provided (dict ``{sn.name: [Monitor, ...]}``
-        or list aligned to subnets), returns ``(outputs, subnet_results)``
-        (or ``(outputs, snapshot, subnet_results)`` if *return_snapshot* is
-        True), collecting per-subnet monitors in the same single simulation
-        pass with ``cadence_K = sn.k`` and ``dt = sn.dt``.
+        With no monitors returns a list per subnetwork of ``(times, data, ctavg)``.
+        With monitors returns ``list[monitor][subnetwork]`` of ``(times, data)``.
+        When *subnet_monitors* is provided, returns ``(outputs, subnet_results)``
+        (or ``(outputs, snapshot, subnet_results)`` if *return_snapshot* is True).
         """
+        ir = _cpp_hybrid.ir
+        if (
+            isinstance(nstep, (bool, np.bool_))
+            or not isinstance(nstep, (int, np.integer))
+            or int(nstep) < 0
+        ):
+            raise ValueError("nstep must be a non-negative integer")
+        nstep_i = int(nstep)
+
         if rng_mode not in ("numpy", "philox"):
             raise ValueError(
                 f"Unsupported rng_mode {rng_mode!r}; expected 'numpy' or 'philox'."
             )
-        if rng_mode == "numpy":
-            for sn_info in self._analysis.subnets:
-                if sn_info.is_stochastic and sn_info.noise_ntau > 0.0:
-                    raise NotImplementedError(
-                        f"Colored OU noise (ntau={sn_info.noise_ntau} > 0) in "
-                        f"subnetwork '{sn_info.name}' requires rng_mode='philox'."
-                    )
 
-        dt = float(min(sn.scheme.dt for sn in self._network_set.subnets))
-        explicit_chunk_size = chunk_size
         if kwargs.get("_monitor_states") is not None:
             self._bold_states = _copy_monitor_states(kwargs["_monitor_states"])
 
-        plan = _monitor_plan.plan_monitors(
-            self,
-            nstep=nstep,
+        plan_info = self._plan_run(
+            nstep=nstep_i,
             chunk_size=chunk_size,
             monitors=monitors,
             subnet_monitors=subnet_monitors,
-            dt=dt,
+            rng_mode=rng_mode,
             kwargs=kwargs,
-            can_merge_subnets_fn=_can_merge_subnets,
-            compute_chunk_size_fn=_compute_chunk_size,
         )
-        if (plan.has_py_bold or plan.has_py_tavg or plan.need_py_sn_tavg) and self._bold_states is None:
+        if (
+            plan_info["has_py_bold"]
+            or plan_info["has_py_tavg"]
+            or plan_info["need_py_sn_tavg"]
+        ) and self._bold_states is None:
             self._bold_states = {}
 
-        self._kmon_armed_keys = {
-            (mi, type(monitors[mi]).__name__) for mi in plan.kernel_mon_indices
-        }
-
-        outputs, kernel_streams, subnet_streams, projection_sidecars = self._backend._run_compiled(
-            self._sim, self._analysis, self._network_set,
-            nstep=nstep, chunk_size=plan.execution_chunk_size,
-            initial_states=initial_states, monitors=monitors,
-            width=self._width,
-            kernel_persn=plan.kernel_persn_specs,
-            kernel_global=plan.kernel_global_specs,
-            complete_window_isteps=plan.complete_window_isteps,
-            gathered_window_sources=plan.gathered_window_sources,
-            local_window_specs=plan.local_window_specs,
-            balloon_windkessel_specs=plan.balloon_windkessel_specs,
-            sn_kernel_monitors=plan.sn_kernel_specs if plan.sn_mons_map is not None else None,
-            explicit_chunk_size=explicit_chunk_size,
-            need_tavg=plan.need_tavg,
-            need_ctavg=plan.need_ctavg,
-            _skip_init=_resuming,
-            _step_offset=_step_offset,
-            _return_snapshot=return_snapshot,
+        total_steps = int(_step_offset) + nstep_i
+        _, compiled_net = self._get_compiled_net(
             rng_mode=rng_mode,
-            _pending_kmon_states=self._pending_kmon_states,
-            _pending_kmon_global_states=self._pending_kmon_global_states,
-            _pending_projection_sidecars=self._pending_projection_sidecars,
-            _pending_cpp_rng_states=self._pending_cpp_rng_states,
+            total_steps=total_steps,
+            seed_override=seed,
         )
+        mon_plan = ir.plan_monitors(compiled_net, plan_info["ir_specs"])
+        monitor_sig = self._build_monitor_sig(compiled_net, mon_plan, plan_info)
+        n_sn = len(self._subnet_names)
 
-        subnet_results = _monitor_plan.assemble_subnet_results(
-            self._analysis,
-            plan.sn_mons_map,
-            plan.sn_py_fallbacks,
-            subnet_streams,
-            outputs,
-            nstep,
+        # ---- Width > 1 path (SIMD lanes) ----
+        if self._width > 1:
+            return self._run_wide(
+                compiled_net=compiled_net,
+                mon_plan=mon_plan,
+                plan_info=plan_info,
+                monitor_sig=monitor_sig,
+                nstep=nstep_i,
+                initial_states=initial_states,
+                monitors=monitors,
+                subnet_monitors=subnet_monitors,
+                return_snapshot=return_snapshot,
+                step_offset=int(_step_offset),
+                resuming=_resuming,
+                rng_mode=rng_mode,
+                seed=seed,
+                noise_seeds=noise_seeds,
+                progress=progress,
+                resume_ckpts=kwargs.get("_resume_ckpts"),
+                resume_mode=kwargs.get("_resume_mode"),
+            )
+
+        # ---- Width == 1 path (single IrRunner with plan caching) ----
+        cache_key = (
+            int(compiled_net.network_hash),
+            int(mon_plan.plan_hash),
+            str(rng_mode),
         )
-        outputs = _monitor_plan.assemble_global_monitor_outputs(
-            self._analysis,
-            monitors,
-            plan,
-            kernel_streams,
-            outputs,
-            dt,
-            self._bold_states,
-            apply_monitors_fn=_apply_monitors,
-            aggregate_raw_outputs_fn=_aggregate_raw_outputs,
+        saved_bold_states = {}
+        reused_runner = False
+        if (
+            not _resuming
+            and self._cached_runner is not None
+            and self._cached_key == cache_key
+        ):
+            runner = self._cached_runner
+            reused_runner = True
+            for b_slot in plan_info["bold_spec_slots"]:
+                saved_bold_states[b_slot] = runner.export_monitor_bold_state(b_slot)
+        elif (
+            _resuming
+            and self._cached_runner is not None
+            and self._cached_key == cache_key
+        ):
+            runner = self._cached_runner
+            reused_runner = True
+        else:
+            runner = ir.IrRunner(compiled_net, mon_plan)
+
+        resume_ckpt = kwargs.get("_resume_ckpt")
+        resume_mode = kwargs.get("_resume_mode")
+        if _resuming:
+            if resume_mode == "full":
+                runner.restore(resume_ckpt)
+            else:
+                runner.restore_neural(resume_ckpt)
+            x0_list = None
+            x_start_list = [
+                np.asarray(runner.state(si), dtype=np.float32).copy()
+                for si in range(n_sn)
+            ]
+        else:
+            x0_list = self._normalize_initial_states_w1(initial_states)
+            for si, x0 in enumerate(x0_list):
+                runner.set_initial_state(si, x0)
+            for b_slot, bst in saved_bold_states.items():
+                runner.set_monitor_bold_state(
+                    b_slot,
+                    bst.hrf_stock,
+                    bst.interim_stock,
+                    int(bst.m_step),
+                    int(bst.interim_count),
+                )
+            x_start_list = x0_list
+
+        # Commit newly created runner to cache only after state init/restore succeeds
+        if not reused_runner:
+            self._cached_key = cache_key
+            self._cached_plan = mon_plan
+            self._cached_runner = runner
+            self._cached_bold_slots = plan_info["bold_spec_slots"]
+
+        # Execute on C++ IrRunner (note: x0 already applied above, pass x0_list=None)
+        raw_streams = self._run_ir_runner(
+            runner,
+            compiled_net,
+            nstep_i,
+            rng_mode,
+            resuming=_resuming,
+            x0_list=None,
+            seed=seed,
+            progress=progress,
+        )
+        self._last_runner = runner
+
+        outputs, subnet_results = self._unpack_outputs(
+            plan_info=plan_info,
+            raw_streams=raw_streams,
+            monitors=monitors,
+            nstep=nstep_i,
+            step_offset=int(_step_offset),
+            x_start_list=x_start_list,
+            is_wide=False,
         )
 
         if not return_snapshot:
@@ -398,68 +2263,268 @@ class CompiledCppSim:
                 return outputs, subnet_results
             return outputs
 
+        ckpt = runner.snapshot()
         snap = {
             "states": [
-                _squeeze_lane(np.asarray(self._sim.get_subnet_state(i))).copy()
-                for i in range(len(self._analysis.subnets))
+                np.asarray(runner.state(si), dtype=np.float32).copy()
+                for si in range(n_sn)
             ],
-            "buffers": {
-                sn.name: np.asarray(
-                    self._sim.get_subnet_buf(i), dtype=np.float32
-                ).copy()
-                for i, sn in enumerate(self._analysis.subnets)
-            },
-            "step": int(self._sim.t_abs()),
-            "rng_states": self._backend._get_rng_states(
-                self._analysis, self._network_set,
-            ),
+            "step": int(runner.t_abs),
+            "ir_checkpoint": bytes(ckpt.to_bytes()),
+            "plan_hash": int(ckpt.plan_hash),
+            "network_hash": int(compiled_net.network_hash),
+            "monitor_sig": monitor_sig,
             "monitor_states": _copy_monitor_states(self._bold_states),
-            "kmon_states": self._sim.get_monitor_states(),
-            "kmon_global_states": self._sim.get_global_monitor_states(),
-            "cpp_rng_states": self._sim.get_rng_states(),
+            "rng_mode": str(rng_mode),
+            "width": 1,
+            "dt0": float(self._dt0),
+            "K_list": list(self._K_list),
         }
-        snap.update(projection_sidecars)
+        if plan_info["checked_proj_key"] and plan_info["checked_proj_identities"]:
+            snap[plan_info["checked_proj_key"]] = dict(plan_info["checked_proj_identities"])
+        if self._has_stochastic and rng_mode == "numpy":
+            snap["rng_states"] = [
+                sn.scheme.noise.random_stream.get_state()
+                for sn in self._network_set.subnets
+                if isinstance(sn.scheme, (HeunStochastic, EulerStochastic))
+            ]
         if subnet_monitors is not None:
             return outputs, snap, subnet_results
         return outputs, snap
 
-    def _gathered_window_sources(self, dt):
-        return _monitor_plan.gathered_window_sources(
-            self._analysis, self._network_set, dt
-        )
+    def _run_wide(
+        self,
+        *,
+        compiled_net,
+        mon_plan,
+        plan_info: dict,
+        monitor_sig: dict,
+        nstep: int,
+        initial_states: Optional[list],
+        monitors: Optional[list],
+        subnet_monitors,
+        return_snapshot: bool,
+        step_offset: int,
+        resuming: bool,
+        rng_mode: str,
+        seed: Optional[int],
+        noise_seeds: Optional[np.ndarray],
+        progress,
+        resume_ckpts,
+        resume_mode,
+    ):
+        """Execute ``width > 1`` via ``ir.SweepRunner`` (or per-lane ``IrRunner`` for snapshots/resume)."""
+        ir = _cpp_hybrid.ir
+        W = self._width
+        n_sn = len(self._subnet_names)
 
-    def _local_balloon_windkessel_spec(self, sn, index, monitor):
-        """Local Recorder BW window on this subnetwork's own physical clock."""
-        return _monitor_plan.local_balloon_windkessel_spec(
-            self._backend,
-            self._analysis,
-            self._width,
-            sn,
-            index,
-            monitor,
-            bw_nominal=_BALLOON_WINDKESSEL_NOMINAL,
+        # Fast SIMD SweepRunner path when no checkpoint/resume or live Python MT sync is required
+        live_numpy_rng = (
+            self._has_stochastic
+            and rng_mode == "numpy"
+            and seed is None
+            and noise_seeds is None
         )
+        if not return_snapshot and not resuming and not live_numpy_rng:
+            sweep_ics, per_lane_ics, _ = self._normalize_initial_states_wide(initial_states)
+            cfg = ir.SweepConfig()
+            cfg.n_sweep = W
+            cfg.width = W
+            cfg.n_threads = 1
+            cfg.n_steps = int(nstep)
+            cfg.retain_traces = True
+            cfg.overrides = []
+            cfg.initial_states = sweep_ics
 
-    def _recorder_window_spec(self, sn, index, monitor):
-        return _monitor_plan.recorder_window_spec(
-            self,
-            sn,
-            index,
-            monitor,
-            bw_nominal=_BALLOON_WINDKESSEL_NOMINAL,
-        )
+            if noise_seeds is not None:
+                cfg.row_seeds = [
+                    int(s) & 0xFFFFFFFFFFFFFFFF
+                    for s in np.asarray(noise_seeds).ravel()[:W]
+                ]
+                cfg.shared_noise = False
+            elif seed is not None:
+                cfg.seed = int(seed) & 0xFFFFFFFFFFFFFFFF
+                cfg.shared_noise = True
+            else:
+                base_seed = 42
+                for sn in self._network_set.subnets:
+                    if isinstance(sn.scheme, (HeunStochastic, EulerStochastic)):
+                        sn_seed = getattr(sn.scheme.noise, "noise_seed", None)
+                        if sn_seed is not None:
+                            base_seed = int(sn_seed)
+                            break
+                cfg.seed = base_seed & 0xFFFFFFFFFFFFFFFF
+                cfg.shared_noise = True
 
-    def _balloon_windkessel_spec(self, slot, monitor, dt):
-        return _monitor_plan.balloon_windkessel_spec(
-            self._backend,
-            self._analysis,
-            self._network_set,
-            self._width,
-            slot,
-            monitor,
-            dt,
-            bw_nominal=_BALLOON_WINDKESSEL_NOMINAL,
+            s_runner = ir.SweepRunner(compiled_net, mon_plan, cfg)
+            s_res = s_runner.run()
+
+            wide_streams = []
+            for t_arr, d_arr in s_res.monitor_outputs:
+                t_np = np.asarray(t_arr, dtype=np.float64)
+                d_np = np.asarray(d_arr, dtype=np.float32)  # (W, T, V, S, M)
+                if d_np.ndim == 5 and d_np.shape[-1] == 1:
+                    d_w = np.ascontiguousarray(np.moveaxis(d_np[..., 0], 0, -1))
+                else:
+                    d_w = np.ascontiguousarray(np.moveaxis(d_np, 0, -1))
+                wide_streams.append((t_np, d_w))
+
+            outputs, subnet_results = self._unpack_outputs(
+                plan_info=plan_info,
+                raw_streams=wide_streams,
+                monitors=monitors,
+                nstep=nstep,
+                step_offset=step_offset,
+                x_start_list=per_lane_ics[0],
+                is_wide=True,
+            )
+            if subnet_monitors is not None:
+                return outputs, subnet_results
+            return outputs
+
+        # Snapshot / resume / live-MT path for width > 1 via per-lane IrRunners
+        from . import ir_adapters as _ir_adapters
+        from tvb.simulator import integrators as tvb_integ
+
+        runners = [ir.IrRunner(compiled_net, mon_plan) for _ in range(W)]
+        if resuming:
+            ckpts = resume_ckpts
+            for lane, r in enumerate(runners):
+                ck = ckpts[lane] if lane < len(ckpts) else ckpts[0]
+                if resume_mode == "full":
+                    r.restore(ck)
+                else:
+                    r.restore_neural(ck)
+            x_start_list = [
+                np.asarray(runners[0].state(si), dtype=np.float32).copy()
+                for si in range(n_sn)
+            ]
+        else:
+            _, per_lane_ics, _ = self._normalize_initial_states_wide(initial_states)
+            for lane, r in enumerate(runners):
+                for si, x0 in enumerate(per_lane_ics[lane]):
+                    r.set_initial_state(si, x0)
+            x_start_list = per_lane_ics[0]
+
+        # When using live Python random_stream across W lanes, snapshot its
+        # pre-run state so every lane gets the exact same initial MT state
+        # (matching v1 broadcast), then sync back from lane 0 after the loop.
+        saved_py_mt = {}
+        saved_py_eta = {}
+        if not resuming and live_numpy_rng:
+            for si, sn in enumerate(self._network_set.subnets):
+                if isinstance(sn.scheme, tvb_integ.IntegratorStochastic):
+                    nz = getattr(sn.scheme, "noise", None)
+                    if nz is None:
+                        continue
+                    rs = getattr(nz, "random_stream", None)
+                    if rs is not None:
+                        saved_py_mt[si] = _ir_adapters._extract_mt_state(rs)
+                    ntau = float(np.asarray(getattr(nz, "ntau", 0.0)).ravel()[0])
+                    if ntau > 0.0 and getattr(nz, "_eta", None) is not None:
+                        saved_py_eta[si] = np.ascontiguousarray(
+                            nz._eta, dtype=np.float64
+                        ).ravel().copy()
+
+        lane_streams = []
+        for lane, r in enumerate(runners):
+            if not resuming and live_numpy_rng:
+                for si, mt_st in saved_py_mt.items():
+                    r.set_mt_state(si, mt_st)
+                for si, eta_arr in saved_py_eta.items():
+                    r.set_ou_eta(si, eta_arr)
+                cb = self._wrap_progress(progress if lane == 0 else None)
+                if cb is not None and int(nstep) > 0:
+                    r.advance(int(nstep), cb)
+                    lane_streams.append(r.drain())
+                else:
+                    lane_streams.append(r.run(int(nstep)))
+                if lane == 0 and not (
+                    hasattr(r, "has_terminal_error") and r.has_terminal_error()
+                ):
+                    for si, sn in enumerate(self._network_set.subnets):
+                        if isinstance(sn.scheme, tvb_integ.IntegratorStochastic):
+                            _ir_adapters._sync_noise_from_runner(
+                                getattr(sn.scheme, "noise", None),
+                                r,
+                                si,
+                                compiled_net.subnets[si],
+                                sn.model,
+                                sync_mt=True,
+                            )
+                continue
+
+            lane_seed = None
+            if noise_seeds is not None:
+                lane_seed = int(np.asarray(noise_seeds).ravel()[lane])
+            elif seed is not None:
+                lane_seed = int(seed)
+            lane_streams.append(
+                self._run_ir_runner(
+                    r,
+                    compiled_net,
+                    nstep,
+                    rng_mode,
+                    resuming=resuming,
+                    x0_list=None,
+                    seed=lane_seed,
+                    progress=progress if lane == 0 else None,
+                )
+            )
+        self._last_runner = runners[0]
+
+        n_streams = len(lane_streams[0]) if lane_streams else 0
+        wide_streams = []
+        for sidx in range(n_streams):
+            t_np = np.asarray(lane_streams[0][sidx][0], dtype=np.float64)
+            d_list = [np.asarray(lane_streams[l][sidx][1], dtype=np.float32) for l in range(W)]
+            if d_list[0].ndim == 4 and d_list[0].shape[-1] == 1:
+                d_w = np.ascontiguousarray(np.concatenate(d_list, axis=-1))
+            else:
+                d_w = np.ascontiguousarray(np.stack(d_list, axis=-1))
+            wide_streams.append((t_np, d_w))
+
+        outputs, subnet_results = self._unpack_outputs(
+            plan_info=plan_info,
+            raw_streams=wide_streams,
+            monitors=monitors,
+            nstep=nstep,
+            step_offset=step_offset,
+            x_start_list=x_start_list,
+            is_wide=True,
         )
+        if not return_snapshot:
+            if subnet_monitors is not None:
+                return outputs, subnet_results
+            return outputs
+
+        ckpts = [r.snapshot() for r in runners]
+        ckpt_bytes = [bytes(ck.to_bytes()) for ck in ckpts]
+        wide_states = [
+            np.ascontiguousarray(
+                np.stack([np.asarray(r.state(si), dtype=np.float32) for r in runners], axis=-1)
+            )
+            for si in range(n_sn)
+        ]
+        snap = {
+            "states": wide_states,
+            "step": int(runners[0].t_abs),
+            "ir_checkpoint": ckpt_bytes[0],
+            "ir_checkpoints": ckpt_bytes,
+            "plan_hash": int(ckpts[0].plan_hash),
+            "network_hash": int(compiled_net.network_hash),
+            "monitor_sig": monitor_sig,
+            "monitor_states": _copy_monitor_states(self._bold_states),
+            "rng_mode": str(rng_mode),
+            "width": int(W),
+            "dt0": float(self._dt0),
+            "K_list": list(self._K_list),
+        }
+        if plan_info["checked_proj_key"] and plan_info["checked_proj_identities"]:
+            snap[plan_info["checked_proj_key"]] = dict(plan_info["checked_proj_identities"])
+        if subnet_monitors is not None:
+            return outputs, snap, subnet_results
+        return outputs, snap
 
     def resume(
         self,
@@ -470,75 +2535,173 @@ class CompiledCppSim:
         monitors: Optional[list] = None,
         rng_mode: str = "numpy",
         subnet_monitors: Optional[dict] = None,
+        **kwargs,
     ):
         """Resume from a snapshot returned by :meth:`run`."""
+        ir = _cpp_hybrid.ir
         if rng_mode not in ("numpy", "philox"):
             raise ValueError(
                 f"Unsupported rng_mode {rng_mode!r}; expected 'numpy' or 'philox'."
             )
-        if (isinstance(nstep, (bool, np.bool_))
-                or not isinstance(nstep, (int, np.integer))
-                or nstep < 0):
+        if (
+            isinstance(nstep, (bool, np.bool_))
+            or not isinstance(nstep, (int, np.integer))
+            or int(nstep) < 0
+        ):
             raise ValueError("nstep must be a non-negative integer")
-        if not monitors and any(
-                "bw_stream_config" in state for state in snapshot.get("kmon_global_states") or ()):
-            raise ValueError("BalloonWindkessel resume requires the compatible global monitors")
-        saved_local_monitors = snapshot.get("kmon_states")
-        step = snapshot.get("step", 0)
-        if monitors and any(isinstance(state, dict) and "coclock_window_config" in state
-                            for state in snapshot.get("kmon_global_states") or ()):
-            if ("step" not in snapshot or isinstance(step, bool)
-                    or not isinstance(step, (int, np.integer)) or not 0 <= step <= np.iinfo(np.uint64).max):
-                raise ValueError("C++ gathered global complete windows require an integer snapshot master tick in range")
-        has_requested_recorders = bool(subnet_monitors) and any(
-            subnet_monitors.values() if isinstance(subnet_monitors, dict) else subnet_monitors
-        )
-        if has_requested_recorders and isinstance(saved_local_monitors, list) and any(
-                isinstance(state, dict) and "local_window_config" in state
-                for per_subnet in saved_local_monitors if isinstance(per_subnet, list)
-                for state in per_subnet):
-            if ("step" not in snapshot or isinstance(step, bool)
-                    or not isinstance(step, (int, np.integer)) or not 0 <= step <= np.iinfo(np.uint64).max):
-                raise ValueError("C++ Recorder complete windows require an integer snapshot master tick in range")
-        states = snapshot["states"]
-        self._backend._init_states(
-            self._sim, self._analysis, self._network_set, states, self._width)
-        buffers = snapshot.get("buffers") or {}
-        for i, sn in enumerate(self._analysis.subnets):
-            if sn.name in buffers:
-                self._sim.set_subnet_buf(
-                    i, np.ascontiguousarray(buffers[sn.name], dtype=np.float32))
+        if not isinstance(snapshot, dict):
+            raise ValueError("snapshot must be a dict returned by run(..., return_snapshot=True)")
+
+        step = snapshot.get("step")
+        if (
+            "step" not in snapshot
+            or isinstance(step, (bool, np.bool_))
+            or not isinstance(step, (int, np.integer))
+            or not 0 <= int(step) <= np.iinfo(np.uint64).max
+        ):
+            raise ValueError(
+                "Invalid snapshot step: expected an integer snapshot master tick in uint64 range"
+            )
         step_offset = int(step)
-        self._sim.set_t_abs(step_offset)
-        rng_states = snapshot.get("rng_states")
-        if rng_states is not None:
-            stoch_idx = 0
-            for sn_info in self._analysis.subnets:
-                if sn_info.is_stochastic:
-                    sn_obj = next(
-                        s for s in self._network_set.subnets
-                        if s.name == sn_info.name
+
+        raw_ckpt = snapshot.get("ir_checkpoint")
+        if not isinstance(raw_ckpt, (bytes, bytearray)):
+            raise ValueError("Invalid snapshot: missing 'ir_checkpoint' bytes")
+        try:
+            ckpt = ir.IrCheckpoint.from_bytes(bytes(raw_ckpt))
+        except Exception as exc:
+            raise ValueError(f"Corrupted snapshot ir_checkpoint: {exc}") from exc
+
+        if int(ckpt.t_abs) != step_offset:
+            raise ValueError(
+                f"Snapshot step ({step_offset}) does not match checkpoint master tick "
+                f"({int(ckpt.t_abs)}) (master cadence phase mismatch)"
+            )
+
+        snap_width = snapshot.get("width", 1)
+        if int(snap_width) != self._width:
+            raise ValueError(
+                f"Snapshot width ({snap_width}) does not match compiled width ({self._width})"
+            )
+
+        resume_ckpts = None
+        if self._width > 1:
+            raw_ckpts = snapshot.get("ir_checkpoints")
+            if raw_ckpts is not None:
+                if len(raw_ckpts) != self._width:
+                    raise ValueError(
+                        f"Snapshot ir_checkpoints count ({len(raw_ckpts)}) != width ({self._width})"
                     )
-                    sn_obj.scheme.noise.random_stream.set_state(
-                        rng_states[stoch_idx]
-                    )
-                    stoch_idx += 1
-        if snapshot.get("monitor_states") is not None:
-            self._bold_states = _copy_monitor_states(
-                snapshot.get("monitor_states"))
-        self._pending_kmon_states = saved_local_monitors if has_requested_recorders else None
-        # Do not restore saved global streams unless global monitors were requested.
-        self._pending_kmon_global_states = (
-            snapshot.get("kmon_global_states") if monitors else None
+                try:
+                    resume_ckpts = [ir.IrCheckpoint.from_bytes(bytes(b)) for b in raw_ckpts]
+                except Exception as exc:
+                    raise ValueError(f"Corrupted snapshot ir_checkpoints: {exc}") from exc
+            else:
+                resume_ckpts = [ckpt] * self._width
+
+        saved_sig = snapshot.get("monitor_sig")
+        if saved_sig is not None and not isinstance(saved_sig, dict):
+            raise ValueError("Invalid snapshot monitor_sig")
+        saved_sig = saved_sig or {}
+
+        # Strict global BW requires compatible global monitors on resume
+        if not monitors and saved_sig.get("has_strict_global_bw"):
+            raise ValueError("BalloonWindkessel resume requires the compatible global monitors")
+
+        # Validate network topology / hash match against target compiled_net
+        total_steps = step_offset + int(nstep)
+        _, compiled_net = self._get_compiled_net(
+            rng_mode=rng_mode,
+            total_steps=total_steps,
+            seed_override=kwargs.get("seed"),
         )
-        self._pending_projection_sidecars = {
-            key: snapshot.get(key)
-            for key in ("bw_projection_identities", "coclock_projection_identities")
-        }
-        self._pending_cpp_rng_states = snapshot.get("cpp_rng_states")
+        if int(ckpt.network_hash) != int(compiled_net.network_hash):
+            raise ValueError(
+                "Incompatible snapshot: network topology or configuration mismatch"
+            )
+        if (
+            "network_hash" in snapshot
+            and int(snapshot["network_hash"]) != int(compiled_net.network_hash)
+        ):
+            raise ValueError(
+                "Incompatible snapshot: network_hash does not match compiled network"
+            )
+        saved_voi_terms = saved_sig.get("subnet_voi_terms")
+        if saved_voi_terms is not None and saved_voi_terms != [
+            list(v) for v in self._voi_term_names
+        ]:
+            raise ValueError(
+                "Incompatible snapshot configuration: observed VOI terms mismatch"
+            )
+
+        # Plan requested monitors and decide full restore vs restore_neural
+        plan_info = self._plan_run(
+            nstep=int(nstep),
+            chunk_size=chunk_size,
+            monitors=monitors,
+            subnet_monitors=subnet_monitors,
+            rng_mode=rng_mode,
+            kwargs=kwargs,
+        )
+        mon_plan = ir.plan_monitors(compiled_net, plan_info["ir_specs"])
+        req_sig = self._build_monitor_sig(compiled_net, mon_plan, plan_info)
+
+        has_requested_global = bool(monitors)
+        has_requested_local = bool(subnet_monitors) and any(
+            subnet_monitors.values()
+            if isinstance(subnet_monitors, dict)
+            else subnet_monitors
+        )
+
+        # Check strict Projection companion sidecar identities if present
+        proj_key = req_sig.get("checked_proj_key")
+        if proj_key and req_sig.get("checked_proj_identities"):
+            saved_proj_ids = snapshot.get(proj_key)
+            if saved_proj_ids != req_sig["checked_proj_identities"]:
+                scope_lbl = (
+                    "BalloonWindkessel"
+                    if proj_key == "bw_projection_identities"
+                    else "C++ co-clock global complete windows"
+                )
+                raise ValueError(
+                    f"{scope_lbl} resume requires matching Projection snapshot identities"
+                )
+
+        if int(mon_plan.plan_hash) == int(ckpt.plan_hash):
+            resume_mode = "full"
+        elif not has_requested_global and not has_requested_local:
+            # Pure neural-only resume (monitors=None/[] and subnet_monitors=None)
+            resume_mode = "neural"
+        else:
+            # Plan hashes differ while monitors/subnet_monitors were explicitly requested.
+            # Enforce strict mismatch refusal for BW, EEG/MEG/iEEG, complete windows, and
+            # local Recorder complete windows.
+            if has_requested_global and (
+                req_sig["has_strict_global"]
+                or req_sig["has_strict_global_bw"]
+                or saved_sig.get("has_strict_global")
+                or saved_sig.get("has_strict_global_bw")
+            ):
+                raise ValueError(
+                    "Incompatible snapshot configuration: requested global monitors "
+                    "do not match snapshot monitor plan"
+                )
+            if has_requested_local and (
+                req_sig["has_strict_local"] or saved_sig.get("has_strict_local")
+            ):
+                raise ValueError(
+                    "Incompatible snapshot configuration: requested Recorder complete "
+                    "window monitors do not match snapshot monitor plan"
+                )
+            resume_mode = "neural"
+
+        prev_bold_states = self._bold_states
+        if snapshot.get("monitor_states") is not None:
+            self._bold_states = _copy_monitor_states(snapshot.get("monitor_states"))
+
         try:
             return self.run(
-                nstep,
+                int(nstep),
                 chunk_size,
                 initial_states=None,
                 monitors=monitors,
@@ -547,12 +2710,14 @@ class CompiledCppSim:
                 _resuming=True,
                 rng_mode=rng_mode,
                 subnet_monitors=subnet_monitors,
+                _resume_ckpt=ckpt,
+                _resume_ckpts=resume_ckpts,
+                _resume_mode=resume_mode,
+                **kwargs,
             )
-        finally:
-            self._pending_kmon_states = None
-            self._pending_kmon_global_states = None
-            self._pending_projection_sidecars = None
-            self._pending_cpp_rng_states = None
+        except Exception:
+            self._bold_states = prev_bold_states
+            raise
 
 
 class CppHybridBackend:
@@ -608,332 +2773,6 @@ class CppHybridBackend:
 
     def _resolve_named_params(self, network_set, params):
         return _resolve_named_params(network_set, params)
-
-    # ------------------------------------------------------------------
-    # compatibility / analysis
-    # ------------------------------------------------------------------
-
-    def _check_compatibility(self, network_set: NetworkSet) -> None:
-        _allowed_integrators = (
-            HeunDeterministic, EulerDeterministic,
-            HeunStochastic, EulerStochastic,
-        )
-        from tvb.simulator.backend.hybrid_common import _validate_multi_dt
-        dt0 = _validate_multi_dt(network_set)
-        v2_only, v2_reason = self._has_v2_only_model_or_topology(
-            network_set, allow_default_reduced_set=True
-        )
-        if v2_only:
-            if "cortical surface topology" in v2_reason:
-                raise NotImplementedError(v2_reason)
-            raise ValueError(v2_reason)
-        for sn in network_set.subnets:
-            model_name = type(sn.model).__name__
-            if not self._model_supported(model_name):
-                self._model_key(sn.model)  # raises if unsupported
-            mro_names = {c.__name__ for c in type(sn.model).__mro__}
-            if "EpileptorRestingState" in mro_names and bool(
-                np.any(np.asarray(getattr(sn.model, "modification", False)))
-            ):
-                raise NotImplementedError(
-                    "CppHybridBackend: EpileptorRestingState with "
-                    "modification=True is not supported. "
-                    "Set model.modification = numpy.array([False])."
-                )
-            if "Hopfield" in mro_names and bool(
-                np.any(np.asarray(getattr(sn.model, "dynamic", False)))
-            ):
-                raise NotImplementedError(
-                    "CppHybridBackend: Hopfield with dynamic=True is not "
-                    "supported. The hybrid codegen path only supports static "
-                    "threshold (dynamic=False). "
-                    "Set model.dynamic = numpy.array([False])."
-                )
-            if (sn.model.number_of_modes != 1
-                    and type(sn.model).__name__ not in _MODEL_IDS
-                    and type(sn.model).__name__ not in _builtin_model_table()
-                    and getattr(sn.model, "dfun_mode", None) != "combined"):
-                raise NotImplementedError(
-                    "Multi-mode simulation is only supported for hand-written, "
-                    "built-in generated, or combined-mode (dfun_mode='combined') models."
-                )
-            if not isinstance(sn.scheme, _allowed_integrators):
-                raise NotImplementedError(
-                    f"CppHybridBackend only supports Heun/Euler "
-                    f"(Deterministic or Stochastic); subnetwork "
-                    f"'{sn.name}' uses {type(sn.scheme).__name__}"
-                )
-            if isinstance(sn.scheme, (HeunStochastic, EulerStochastic)):
-                from tvb.simulator.noise import Additive
-                if not isinstance(sn.scheme.noise, Additive):
-                    raise NotImplementedError(
-                        "CppHybridBackend only supports Additive noise."
-                    )
-            if getattr(sn, "local_connectivity", None) is not None:
-                raise NotImplementedError(
-                    "Surface Subnetwork with local_connectivity requires v2 IR "
-                    "(run_network / run_ir / sweep_ir)"
-                )
-            model_local_coupling = getattr(sn.scheme, "model_local_coupling", 0.0)
-            if np.any(np.asarray(model_local_coupling) != 0.0):  # NOSONAR(S1244) exact zero allowed; nonzero rejected.
-                raise NotImplementedError(
-                    "CppHybridBackend does not support nonzero local_coupling."
-                )
-        for p in self._all_projections(network_set):
-            cfun_name = type(p.cfun).__name__ if p.cfun is not None else None
-            if cfun_name is not None and cfun_name not in _CFUN_IDS:
-                raise NotImplementedError(
-                    f"CppHybridBackend does not support coupling {cfun_name}. "
-                    f"Supported: {sorted(_CFUN_IDS)}"
-                )
-            n_src = np.size(p.source_cvar)
-            n_tgt = np.size(p.target_cvar)
-            if n_src < 1 or n_tgt < 1:
-                raise ValueError(
-                    "Projection must define non-empty source_cvar and target_cvar."
-                )
-            if n_src > 1 and n_tgt > 1 and n_src != n_tgt:
-                cfun_type = _cfun_type(p)
-                if cfun_type not in ("sigmoidal_jr", "pre_sigmoidal_dynamic"):
-                    raise NotImplementedError(
-                        f"CppHybridBackend does not support unmatched "
-                        f"multi-to-multi cvar mapping ({n_src} -> {n_tgt})."
-                    )
-
-    @staticmethod
-    def _all_projections(network_set: NetworkSet) -> list:
-        out = []
-        for sn in network_set.subnets:
-            out.extend(sn.projections or [])
-        out.extend(network_set.projections or [])
-        return out
-
-    def _analyse(self, network_set: NetworkSet) -> NetworkAnalysis:
-        """Map a NetworkSet onto the C++ core's subnets/projections."""
-        self._check_compatibility(network_set)
-        from tvb.simulator.backend.hybrid_common import _validate_multi_dt
-        subnet_index = {sn.name: i for i, sn in enumerate(network_set.subnets)}
-        dt0 = _validate_multi_dt(network_set)
-
-        subnets = []
-        for sn in network_set.subnets:
-            model_id, n_parm, n_cvar_m, n_svar_m, parm_names = \
-                self._model_key(sn.model)
-            params = self._params_for_model(
-                sn.model, parm_names, n_nodes=int(sn.nnodes)
-            )  # (n_nodes, n_parm)
-            n_svar = int(sn.model.nvar) if n_svar_m is None else n_svar_m
-            svar_names = tuple(str(n) for n in sn.model.state_variables)
-            # voi entries: (kind, a, b) with kind 0 = state var a,
-            # kind 1 = derived difference a - b (parses simple
-            # binary expressions like 'x2 - x1')
-            voi = []
-            for v in sn.model.variables_of_interest:
-                if isinstance(v, (int, np.integer)):
-                    voi.extend([0, int(v), 0])
-                else:
-                    expr = str(v).replace(" ", "")
-                    if "-" in expr[1:]:
-                        a, b = expr.split("-", 1)
-                        voi.extend([1, svar_names.index(a), svar_names.index(b)])
-                    else:
-                        voi.extend([0, svar_names.index(expr), 0])
-            is_stoch = isinstance(sn.scheme, (HeunStochastic, EulerStochastic))
-            integ_id = 1 if isinstance(
-                sn.scheme, (HeunDeterministic, HeunStochastic)) else 0
-            sv_lo = sv_hi = None
-            svb = getattr(sn.model, "state_variable_boundaries", None)
-            if svb:
-                sv_lo = np.full(n_svar, -np.inf, dtype=np.float32)
-                sv_hi = np.full(n_svar, np.inf, dtype=np.float32)
-                _f32_max = float(np.finfo(np.float32).max)
-                for sv_name, bounds in svb.items():
-                    idx = svar_names.index(sv_name)
-                    if (bounds[0] is not None and np.isfinite(bounds[0])
-                            and abs(float(bounds[0])) <= _f32_max):
-                        sv_lo[idx] = np.float32(bounds[0])
-                    if (bounds[1] is not None and np.isfinite(bounds[1])
-                            and abs(float(bounds[1])) <= _f32_max):
-                        sv_hi[idx] = np.float32(bounds[1])
-            clamp_indices = clamp_values = None
-            if getattr(sn.scheme, "clamped_state_variable_values", None) is not None:
-                cidx = np.asarray(
-                    sn.scheme.clamped_state_variable_indices, dtype=np.int32
-                ).ravel()
-                if cidx.size > 0:
-                    clamp_indices = cidx
-                    values = np.asarray(
-                        sn.scheme.clamped_state_variable_values,
-                        dtype=np.float32,
-                    )
-                    clamp_values = np.broadcast_to(
-                        values,
-                        (len(clamp_indices), sn.nnodes, sn.model.number_of_modes),
-                    ).copy()
-            model_name = type(sn.model).__name__
-            nsig = None
-            seed = 0
-            ntau = 0.0
-            if is_stoch:
-                nsig = np.asarray(sn.scheme.noise.nsig, dtype=np.float64).ravel()
-                if nsig.size == 1:
-                    nsig = np.full(sn.model.nvar, float(nsig[0]))
-                seed = int(getattr(sn.scheme.noise, "noise_seed", 0) or 0)
-                ntau = float(getattr(sn.scheme.noise, "ntau", 0.0) or 0.0)
-            subnets.append(SubnetworkInfo(
-                stimuli=list(sn.stimuli or []),
-                name=sn.name,
-                n_nodes=int(sn.nnodes),
-                n_svar=n_svar,
-                n_parm=len(parm_names),
-                n_modes=int(getattr(sn.model, "number_of_modes", 1)),
-                n_cvar=(int(sn.model.cvar.size) if n_cvar_m is None
-                        else n_cvar_m),
-                model_id=model_id,
-                runtime_library=self._runtime_libraries.get(model_name),
-                model_name=model_name,
-                model=sn.model,
-                params=params,
-                voi=voi,
-                is_stochastic=is_stoch,
-                noise_nsig=nsig,
-                noise_seed=seed,
-                noise_ntau=ntau,
-                node_indices=(np.asarray(sn.node_indices, dtype=np.int64)
-                             if getattr(sn, "node_indices", None) is not None
-                             else None),
-                dt=float(sn.scheme.dt),
-                k=max(1, int(round(float(sn.scheme.dt) / dt0))),
-                parm_index={k: i for i, k in enumerate(parm_names)},
-                integ_id=integ_id,
-                sv_lo=sv_lo,
-                sv_hi=sv_hi,
-                clamp_indices=clamp_indices,
-                clamp_values=clamp_values,
-            ))
-
-        projections = []
-        tgt_models = {sn.name: sn.model for sn in network_set.subnets}
-        entries = []
-        for sn in network_set.subnets:
-            for p in (sn.projections or []):
-                entries.append((p, sn.name, sn.name, False))
-        for p in (network_set.projections or []):
-            entries.append((p, p.source.name, p.target.name, True))
-        for p, src_name, tgt_name, is_inter in entries:
-            weights_csr = p.weights.copy().astype(np.float32)
-            nz_mask = weights_csr.data != 0
-            weights_csr.eliminate_zeros()
-            idelays = np.atleast_1d(p.idelays).astype(np.int32)
-            idelays = idelays[nz_mask] if idelays.size else idelays
-            horizon = int(p._horizon)
-            # source_cvar entries index state variables directly
-            src_cvars_list = [int(v) for v in np.atleast_1d(p.source_cvar)]
-            target_cvars_list = [int(v) for v in np.atleast_1d(p.target_cvar)]
-            cfun_name = type(p.cfun).__name__ if p.cfun is not None else None
-            cfun_use_classic = False
-            if cfun_name is None:
-                cfun_id, cfun_params, n_cfun_parm = (
-                    _PASSTHROUGH_CFUN, np.zeros(0, np.float32), 0)
-            else:
-                cfun_id = _CFUN_TYPE_IDS[_cfun_type(p)]
-                cfun_params = self._cfun_params(
-                    p.cfun, n_src_cvar=len(src_cvars_list)
-                )
-                if cfun_id == 8 and getattr(p.cfun, "use_classic", 1):
-                    cfun_params = cfun_params.copy()
-                    cfun_params[0] *= cfun_params[0]
-                    cfun_use_classic = True
-                n_cfun_parm = len(_CPP_CFUN_PARAM_ATTRS[cfun_name])
-            if is_inter:
-                pr_name = (getattr(p, "name", None)
-                           or f"{src_name}_to_{tgt_name}")
-                lookup = pr_name
-            else:
-                pr_name = getattr(p, "name", None) or "intra"
-                lookup = (f"{tgt_name}.{pr_name}"
-                          if pr_name == "intra" else pr_name)
-            if is_inter:
-                _mm = getattr(p, "mode_map", None)
-                mode_map = (
-                    np.asarray(_mm, dtype=np.float32)
-                    if _mm is not None else
-                    np.ones((int(p.source.model.number_of_modes),
-                             int(p.target.model.number_of_modes)),
-                            dtype=np.float32)
-                )
-            else:
-                mode_map = None
-
-            tgt_model = p.target.model if is_inter else tgt_models[tgt_name]
-            tgt_model_cvar = np.asarray(tgt_model.cvar, dtype=np.int32)
-            tsc = self._target_scales_raw(p)
-            is_collapsing = cfun_id in (6, 9)  # sigmoidal_jr, pre_sigmoidal_dynamic
-            w_data = weights_csr.data.astype(np.float32)
-            w_idx = weights_csr.indices.astype(np.uint32)
-            w_ptr = weights_csr.indptr.astype(np.uint32)
-            del_arr = idelays.astype(np.uint32)
-
-            if len(target_cvars_list) == 1:
-                tgt = target_cvars_list[0]
-                tgt_state_cvar = int(tgt_model_cvar[tgt])
-                ts = (float(tsc[0]) if tsc is not None and tsc.size > 0
-                      else 1.0)
-                if is_collapsing or len(src_cvars_list) == 1:
-                    channel_pairs = [(list(src_cvars_list), tgt, ts, tgt_state_cvar)]
-                else:
-                    channel_pairs = [
-                        ([sc], tgt, ts, tgt_state_cvar)
-                        for sc in src_cvars_list
-                    ]
-            else:
-                channel_pairs = []
-                for ch, tgt in enumerate(target_cvars_list):
-                    if is_collapsing or len(src_cvars_list) == 1:
-                        srcs = list(src_cvars_list)
-                    else:
-                        srcs = [src_cvars_list[ch]]
-                    ts = (float(tsc[ch]) if tsc is not None and ch < tsc.size
-                          else (float(tsc[0]) if tsc is not None and tsc.size == 1
-                                else 1.0))
-                    tgt_state_cvar = int(tgt_model_cvar[tgt])
-                    channel_pairs.append((srcs, tgt, ts, tgt_state_cvar))
-
-            for srcs, tgt, ts, tgt_state_cvar in channel_pairs:
-                projections.append(ProjectionInfo(
-                    ts=ts,
-                    target_scales=tsc,
-                    target_cvars_list=[tgt],
-                    tgt_state_cvar=tgt_state_cvar,
-                    mode_map=mode_map,
-                    name=pr_name,
-                    lookup=lookup,
-                    is_inter=is_inter,
-                    src_sn=subnet_index[src_name],
-                    tgt_sn=subnet_index[tgt_name],
-                    w=w_data,
-                    idx=w_idx,
-                    ptr=w_ptr,
-                    idelays=del_arr,
-                    horizon=horizon,
-                    cfun_id=cfun_id,
-                    src_cvar=srcs[0],
-                    src_cvars_list=srcs,
-                    n_src_cvars=len(srcs),
-                    tgt_cvar=tgt,
-                    n_cfun_parm=n_cfun_parm,
-                    scale=float(p.scale),
-                    cfun_params=cfun_params,
-                    cfun_use_classic=cfun_use_classic,
-                ))
-
-        # per-source-subnet horizon = max outgoing projection horizon
-        for pr in projections:
-            src = subnets[pr.src_sn]
-            src.horizon = max(src.horizon, pr.horizon)
-
-        return NetworkAnalysis(
-            subnets=subnets, projections=projections, dt=dt0)
 
     @classmethod
     def _ensure_generic_dfuns(cls, model=None):
@@ -1214,13 +3053,6 @@ class CppHybridBackend:
         return out
 
     @staticmethod
-    def _target_scales(p) -> float:
-        ts = getattr(p, "target_scales", None)
-        if ts is None or np.size(ts) == 0:
-            return 1.0
-        return float(np.asarray(ts).ravel()[0])
-
-    @staticmethod
     def _target_scales_raw(p):
         ts = getattr(p, "target_scales", None)
         if ts is None:
@@ -1229,7 +3061,7 @@ class CppHybridBackend:
         return a if a.size else None
 
     # ------------------------------------------------------------------
-    # build / run
+    # build / run (v2 typed IR engine)
     # ------------------------------------------------------------------
 
     def compile(
@@ -1240,110 +3072,39 @@ class CppHybridBackend:
         eager: bool = True,
         width: int = 1,
     ) -> CompiledCppSim:
-        """Build the C++ simulation for *network_set*.
+        """Build the C++ v2 IR simulation for *network_set*.
 
         *width* is the SIMD lane count (batch members packed per lane):
-        use 1 for single simulations, 8 for SIMD batch sweeps.
+        use 1 for single simulations, 4/8/16 for SIMD batch lanes.
         """
-        analysis = self._analyse(network_set)
-        key = self._topology_key(analysis)
+        from . import ir_adapters as _ir_adapters
+        from tvb.simulator.backend.hybrid_common import _validate_multi_dt
+
+        if isinstance(width, (bool, np.bool_)) or width not in (1, 4, 8, 16):
+            raise ValueError(
+                f"Unsupported SIMD width {width!r}; expected one of (1, 4, 8, 16)."
+            )
+        width = int(width)
+        _validate_multi_dt(network_set)
+
+        ir = _cpp_hybrid.ir
+        net_spec, _ = _ir_adapters.lower_hybrid_network(
+            network_set,
+            monitors=[],
+            profile=ir.ScientificProfile.HybridLegacy,
+            nstep=0,
+            rng_mode="numpy",
+        )
+        compiled_net = ir.compile_network(net_spec)
+
+        key = (int(compiled_net.network_hash), width)
         token = self._RUN_FN_CACHE.get(key)
         if token is None:
             token = object()
             self._RUN_FN_CACHE[key] = token
-        sim = Sim(width)
-        self._build_sim(sim, analysis, network_set, width)
-        cc = CompiledCppSim(self, analysis, network_set, sim, width)
+        cc = CompiledCppSim(self, network_set, net_spec, compiled_net, width)
         cc._run_network_fn = token
         return cc
-
-    def _topology_key(self, analysis) -> str:
-        import hashlib
-        parts = []
-        for sn in analysis.subnets:
-            parts.append((
-                sn.model_name, sn.n_nodes, sn.n_modes,
-                sn.n_svar, sn.n_cvar, sn.horizon, sn.dt, sn.k,
-                sn.integ_id,
-                tuple(sn.sv_lo.tolist()) if sn.sv_lo is not None else None,
-                tuple(sn.sv_hi.tolist()) if sn.sv_hi is not None else None,
-                (tuple(sn.clamp_indices.tolist())
-                 if sn.clamp_indices is not None else None),
-            ))
-        for pr in analysis.all_projections:
-            parts.append((
-                pr.src_sn, pr.tgt_sn, pr.cfun_id,
-                pr.n_tgt_nodes, tuple(pr.src_cvars_list),
-                pr.tgt_cvar, pr.tgt_state_cvar, pr.ts,
-            ))
-        # cache key only, not security-sensitive (Sonar)
-        return hashlib.md5(repr(parts).encode(),
-                           usedforsecurity=False).hexdigest()
-
-    def _build_sim(self, sim, analysis, network_set, width):
-        """Populate an empty Sim from an analysis (no per-lane params)."""
-        for i, sn in enumerate(analysis.subnets):
-            sim.add_subnet(
-                sn.n_nodes, sn.n_svar, sn.n_parm, sn.n_cvar,
-                sn.model_id, sn.horizon, sn.n_modes,
-                k=sn.k, dt=float(sn.dt), integ_id=sn.integ_id,
-                generic_dfun=(sn.runtime_library.function_pointer
-                              if sn.runtime_library is not None else 0),
-            )
-            sim.set_voi_specs(i, sn.voi)
-            if sn.sv_lo is not None:
-                sim.set_subnet_bounds(
-                    i,
-                    np.ascontiguousarray(sn.sv_lo, dtype=np.float32),
-                    np.ascontiguousarray(sn.sv_hi, dtype=np.float32),
-                )
-            if sn.clamp_indices is not None:
-                sim.set_subnet_clamps(
-                    i,
-                    np.ascontiguousarray(sn.clamp_indices, dtype=np.int32),
-                    np.ascontiguousarray(sn.clamp_values, dtype=np.float32),
-                )
-        integ_id = 1 if isinstance(
-            network_set.subnets[0].scheme,
-            (HeunDeterministic, HeunStochastic)) else 0
-        sim.set_opts(integ_id, analysis.dt, 1)
-        for i, pr in enumerate(analysis.projections):
-            srcs = pr.src_cvars_list if pr.src_cvars_list else [pr.src_cvar]
-            sim.add_projection(
-                pr.src_sn, pr.tgt_sn, pr.w, pr.idx, pr.ptr,
-                np.asarray(pr.idelays, dtype=np.uint32), pr.cfun_id,
-                np.asarray(srcs, dtype=np.int32),
-                pr.tgt_cvar, pr.n_cfun_parm, np.float32(pr.scale),
-                np.float32(getattr(pr, "ts", 1.0)),
-                int(getattr(pr, "tgt_state_cvar", 0)),
-                pr.mode_map,
-            )
-            cp = np.broadcast_to(
-                pr.cfun_params[:, None], (max(pr.n_cfun_parm, 0), width)
-            ).copy() if pr.n_cfun_parm else np.zeros((0, width), np.float32)
-            sim.set_cfun_params(i, cp)
-        for i, sn in enumerate(analysis.subnets):
-            pp = np.broadcast_to(
-                sn.params[:, :, None],
-                (sn.n_nodes, sn.n_parm, width),
-            ).copy()
-            sim.set_subnet_params(i, pp)
-
-    def _init_states(self, sim, analysis, network_set, initial_states, width):
-        for i, sn in enumerate(analysis.subnets):
-            nm = sn.n_modes
-            if initial_states is not None:
-                st = np.asarray(initial_states[i], dtype=np.float32)
-                st = np.reshape(st, (sn.n_svar, sn.n_nodes, nm))
-            else:
-                st = np.zeros((sn.n_svar, sn.n_nodes, nm), np.float32)
-            # broadcast the (n_svar, n_nodes, n_modes) state across lanes
-            x0 = np.broadcast_to(
-                st[:, :, :, np.newaxis],
-                (sn.n_svar, sn.n_nodes, nm, width),
-            ).copy()
-            # core expects (n_svar, n_node, n_modes, W)
-            sim.set_subnet_state(i, np.ascontiguousarray(x0))
 
     def _validate_monitors(self, monitors, chunk_size):
         from tvb.simulator.monitors import Raw, SubSample, AfferentCoupling
@@ -1359,672 +3120,11 @@ class CppHybridBackend:
                     "Raw monitor requires chunk_size=1; "
                     "pass chunk_size=1 to run_network()")
 
-    @staticmethod
-    def _get_rng_states(analysis, network_set):
-        states = []
-        for sn_info in analysis.subnets:
-            if sn_info.is_stochastic:
-                sn_obj = next(
-                    s for s in network_set.subnets
-                    if s.name == sn_info.name)
-                states.append(sn_obj.scheme.noise.random_stream.get_state())
-        return states
-
-    def _validate_horizons(self, analysis):
-        for pr in analysis.projections:
-            if pr.idelays.size:
-                need = int(np.max(pr.idelays)) + 1
-                if pr.horizon < need:
-                    raise ValueError(
-                        f"Projection '{pr.name}' horizon {pr.horizon} < "
-                        f"max(idelay)+1 = {need}; delays would alias."
-                    )
-
-    @staticmethod
-    def _kernel_collectable(m):
-        """True when *m* is handled by the C++ ``kmon<W>`` monitor engines."""
-        return _monitor_plan.kernel_collectable(m)
-
-    @staticmethod
-    def _monitor_voi_list(m):
-        return _monitor_plan.monitor_voi_list(m)
-
-    @staticmethod
-    def _checked_monitor_voi_list(m, n_src_v, scope):
-        return _monitor_plan.checked_monitor_voi_list(m, n_src_v, scope)
-
-    @staticmethod
-    def _complete_window_istep(m, dt, scope="regional", clock_name="source"):
-        return _monitor_plan.complete_window_istep(
-            m, dt, scope=scope, clock_name=clock_name
-        )
-
-    @staticmethod
-    def _regional_projection_spec(m, n_src_v, n_space):
-        return _monitor_plan.regional_projection_spec(m, n_src_v, n_space)
-
-    def _monitor_attach_spec(
-        self,
-        slot,
-        m,
-        n_src_v,
-        n_space,
-        dt,
-        cadence_K=1,
-        explicit_chunk_size=None,
-        nstep=0,
-        is_resuming=False,
-        return_snapshot=False,
-        complete_window_istep=None,
-        local_window=False,
-        gathered_window=False,
-    ):
-        """Build a C++ ``kmon<W>`` spec dict for monitor *m*."""
-        return _monitor_plan.monitor_attach_spec(
-            slot,
-            m,
-            n_src_v,
-            n_space,
-            dt,
-            cadence_K=cadence_K,
-            explicit_chunk_size=explicit_chunk_size,
-            nstep=nstep,
-            is_resuming=is_resuming,
-            return_snapshot=return_snapshot,
-            complete_window_istep=complete_window_istep,
-            local_window=local_window,
-            gathered_window=gathered_window,
-        )
-
-    @staticmethod
-    def _lower_subnet_stimuli(sn_info, dt0, total_steps):
-        """Lower a subnet's Stim list to ``(cph_stim_specs, legacy_stims)``."""
-        from tvb.datatypes import equations as _eqs
-        from tvb.datatypes.patterns import SpatioTemporalPattern
-
-        eq_map = (
-            (_eqs.Linear, 1, ("a", "b")),
-            (_eqs.Sinusoid, 2, ("amp", "frequency")),
-            (_eqs.Cosine, 3, ("amp", "frequency")),
-            (_eqs.PulseTrain, 4, ("T", "tau", "amp", "onset")),
-            (_eqs.Alpha, 5, ("onset", "alpha", "beta")),
-            (_eqs.GeneralizedSigmoid, 6, ("low", "high", "midpoint", "sigma")),
-            (_eqs.Gaussian, 7, ("amp", "sigma", "midpoint", "offset")),
-            (_eqs.DoubleGaussian, 8, (
-                "amp_1", "sigma_1", "midpoint_1",
-                "amp_2", "sigma_2", "midpoint_2")),
-            (_eqs.Sigmoid, 9, ("amp", "radius", "sigma", "offset")),
-        )
-
-        specs = []
-        legacy = []
-        for s in (sn_info.stimuli or ()):
-            target_slots = np.asarray(s.target_cvar)
-            if target_slots.ndim != 1 or target_slots.size == 0:
-                raise ValueError(
-                    f"Stimulus for subnetwork '{sn_info.name}' must have a "
-                    "non-empty one-dimensional target_cvar array; "
-                    f"got shape {target_slots.shape}."
-                )
-            if target_slots.dtype.kind not in "iu":
-                raise ValueError(
-                    f"Stimulus for subnetwork '{sn_info.name}' has "
-                    f"non-integer target_cvar {target_slots.tolist()}."
-                )
-            target_slots = target_slots.astype(np.int32, copy=False)
-            if np.any(target_slots < 0) or np.any(target_slots >= sn_info.n_cvar):
-                raise ValueError(
-                    f"Stimulus for subnetwork '{sn_info.name}' has target "
-                    f"slots {target_slots.tolist()} outside "
-                    f"[0, {sn_info.n_cvar - 1}]."
-                )
-
-            pat = getattr(s, "stimulus", None)
-            if not isinstance(pat, SpatioTemporalPattern):
-                legacy.append(s)
-                continue
-
-            if getattr(pat, "_spatial_pattern", None) is None and hasattr(
-                pat, "configure_space"
-            ):
-                pat.configure_space()
-            sp_raw = getattr(pat, "_spatial_pattern", None)
-            if sp_raw is None:
-                legacy.append(s)
-                continue
-            sp_arr = np.asarray(sp_raw, dtype=np.float64)
-            if sp_arr.ndim == 1:
-                sp_arr = sp_arr[:, np.newaxis]
-            n_nodes = int(sn_info.n_nodes)
-            node_idx = sn_info.node_indices
-            if sp_arr.shape[0] == n_nodes:
-                pass
-            elif (
-                node_idx is not None
-                and sp_arr.shape[0] > n_nodes
-                and node_idx.size == n_nodes
-                and int(np.min(node_idx)) >= 0
-                and int(np.max(node_idx)) < sp_arr.shape[0]
-            ):
-                sp_arr = sp_arr[node_idx]
-            else:
-                raise ValueError(
-                    f"Stimulus spatial size {sp_arr.shape[0]} != n_nodes ({n_nodes}) "
-                    f"for subnetwork '{sn_info.name}'; set matching node_indices to "
-                    "slice a full-connectome stimulus."
-                )
-            if getattr(s, "weights", None) is not None:
-                sp_arr = s.weights @ sp_arr
-            sp_vec = np.ascontiguousarray(sp_arr, dtype=np.float32).ravel()
-            if sp_vec.size != n_nodes:
-                raise ValueError(
-                    f"Stimulus spatial size {sp_vec.size} != n_nodes ({n_nodes}) "
-                    f"for subnetwork '{sn_info.name}'."
-                )
-
-            temp = getattr(pat, "temporal", None)
-            if temp is None:
-                legacy.append(s)
-                continue
-
-            matched = None
-            temp_cls = type(temp)
-            # PulseTrain has discontinuous step boundaries (var > onset, phase < tau);
-            # when dt0 is not exact in binary float32 (e.g. 0.1 ms), simw's float32
-            # dt causes step*float32(dt) to drift across boundaries vs float64 arange.
-            # Evaluate it on the float64 master grid as compact 1D STIM_DISCRETE_1D.
-            if (temp_cls is _eqs.PulseTrain
-                    and float(dt0) != float(np.float32(dt0))):
-                matched = None
-            else:
-                for eq_cls, eq_kind, pkeys in eq_map:
-                    if temp_cls is eq_cls:
-                        matched = (eq_kind, pkeys)
-                        break
-
-            if matched is not None:
-                eq_kind, pkeys = matched
-                eq_params = [float(temp.parameters[k]) for k in pkeys]
-                specs.append({
-                    "n_node": int(sn_info.n_nodes),
-                    "target_cvars": target_slots.tolist(),
-                    "spatial": sp_vec,
-                    "lane_varying": False,
-                    "eq_kind": int(eq_kind),
-                    "onset_t0": 0.0,
-                    "dt0": float(dt0),
-                    "eq_params": eq_params,
-                    "scale": float(s.projection_scale),
-                })
-            else:
-                # Arbitrary custom temporal equation -> 1D master-grid table
-                t_grid = np.arange(
-                    0, int(total_steps) + 1, dtype=np.float64) * float(dt0)
-                t_1d = np.ascontiguousarray(
-                    temp.evaluate(t_grid), dtype=np.float32).ravel()
-                specs.append({
-                    "n_node": int(sn_info.n_nodes),
-                    "target_cvars": target_slots.tolist(),
-                    "spatial": sp_vec,
-                    "lane_varying": False,
-                    "eq_kind": 0,  # STIM_DISCRETE_1D
-                    "dt0": float(dt0),
-                    "temporal_1d": t_1d,
-                    "step_offset": 0,
-                    "scale": float(s.projection_scale),
-                })
-        return specs, legacy
-
-    def _build_legacy_stim_arrays(self, analysis, legacy_by_sn, nstep, width,
-                                  step_offset=0):
-        """Legacy 5D dense stimulus fallback for non-separable stimuli."""
-        from tvb.simulator.backend.hybrid_common import _stim_master_grid
-        if not any(legacy_by_sn):
-            return None
-        stim_by_sn = []
-        for sn, leg_list in zip(analysis.subnets, legacy_by_sn):
-            if not leg_list:
-                stim_by_sn.append(None)
-                continue
-            nm = sn.n_modes
-            arr = np.zeros(
-                (nstep, sn.n_cvar, sn.n_nodes, nm, width), np.float32)
-            for stim in (_stim_master_grid(
-                    s, analysis.dt, step_offset + int(nstep))
-                    for s in leg_list):
-                target_slots = np.asarray(stim.target_cvar).astype(np.intp)
-                for step_idx in range(step_offset + 1,
-                                      step_offset + int(nstep) + 1):
-                    sc = np.asarray(stim.get_coupling(step_idx), dtype=np.float32)
-                    if sc.ndim == 2:
-                        sc = sc[:, :, np.newaxis]
-                    sc = np.broadcast_to(
-                        sc, (target_slots.size, sn.n_nodes, nm))
-                    for li, slot in enumerate(target_slots):
-                        arr[step_idx - step_offset - 1, slot, :, :, 0] += sc[li]
-            if width > 1:
-                arr = np.repeat(arr, width, axis=4)
-            stim_by_sn.append(np.ascontiguousarray(arr))
-        return stim_by_sn
-
-    @staticmethod
-    def _projection_attachment_identity(spec, n_voi):
-        return _monitor_plan.projection_attachment_identity(spec, n_voi)
-
-    def _run_compiled(
-        self, sim, analysis, network_set, nstep=100, chunk_size=None,
-        initial_states=None, monitors=None, width=1, _init_only=False,
-        kernel_collect=None, _skip_init=False, _step_offset=0,
-        kernel_persn=None, kernel_global=None, sn_kernel_monitors=None,
-        complete_window_isteps=None, balloon_windkessel_specs=None,
-        local_window_specs=None, gathered_window_sources=None,
-        explicit_chunk_size=None, need_tavg=True, need_ctavg=True,
-        _return_snapshot=False, rng_mode="numpy",
-        _pending_kmon_states=None, _pending_kmon_global_states=None,
-        _pending_projection_sidecars=None, _pending_cpp_rng_states=None,
-    ):
-        """Run the C++ core and return results, monitor streams, and mixed projection identities."""
-        self._validate_monitors(monitors, chunk_size)
-        self._validate_horizons(analysis)
-        cs = int(chunk_size) if chunk_size else 1
-
-        # Backward compat if an internal caller passes legacy `kernel_collect`
-        if kernel_persn is None:
-            kernel_persn = list(kernel_collect or ())
-        if kernel_global is None:
-            kernel_global = []
-
-        n_sn = len(analysis.subnets)
-        should_merge = (n_sn > 1) and _can_merge_subnets(analysis.subnets)
-
-        checked_projection_companions = bool(balloon_windkessel_specs or (gathered_window_sources and should_merge))
-        if checked_projection_companions:
-            from tvb.simulator.monitors import Projection
-
-            for _, m in kernel_global:
-                if (isinstance(m, Projection) and not isinstance(m, _REGIONAL_PROJECTION_MONITORS)
-                        and m.obsnoise is not None):
-                    raise NotImplementedError("C++ checked global Projection companions require obsnoise=None")
-
-        if not _skip_init:
-            # set_subnet_state resets the simulator tick. Arm/reset staged
-            # monitors only after the fresh clock and state are initialized.
-            self._init_states(sim, analysis, network_set, initial_states, width)
-        elif balloon_windkessel_specs and _pending_kmon_global_states is None:
-            raise ValueError("BalloonWindkessel resume requires global monitor snapshot state")
-        elif complete_window_isteps and _pending_kmon_global_states is None:
-            scope = "gathered global" if gathered_window_sources else "regional"
-            raise ValueError(f"C++ {scope} complete windows require global monitor snapshot state")
-
-        # 1. Arm per-subnet monitors (global persn monitors + Recorder monitors)
-        persn_counts = [0] * n_sn
-        sn_mon_map_idx = [[] for _ in range(n_sn)]  # (kind_tag, key, slot_pos)
-        for si, sn in enumerate(analysis.subnets):
-            n_voi = len(sn.voi) // 3
-            atts = []
-            for mi, m in kernel_persn:
-                atts.append(self._monitor_attach_spec(
-                    mi, m, n_voi, sn.n_nodes, analysis.dt,
-                    cadence_K=1,
-                    explicit_chunk_size=explicit_chunk_size,
-                    nstep=int(nstep),
-                    is_resuming=_skip_init,
-                    return_snapshot=_return_snapshot,
-                ))
-                sn_mon_map_idx[si].append(("global_persn", mi))
-            if sn_kernel_monitors is not None:
-                for ri, rm in sn_kernel_monitors.get(sn.name, ()):
-                    window = (local_window_specs or {}).get((sn.name, ri))
-                    atts.append(window or self._monitor_attach_spec(
-                        _RECORDER_SLOT_BASE + ri, rm, n_voi, sn.n_nodes, float(sn.dt),
-                        cadence_K=sn.k,
-                        explicit_chunk_size=None,
-                        nstep=int(nstep),
-                        is_resuming=_skip_init,
-                        return_snapshot=_return_snapshot,
-                    ))
-                    sn_mon_map_idx[si].append(("recorder", ri))
-            sim.set_monitors(si, atts)
-            persn_counts[si] = len(atts)
-
-        # 2. Arm multi-subnet / single-subnet global monitors
-        projection_sidecars = {}
-        if kernel_global:
-            if gathered_window_sources:
-                gather_specs = gathered_window_sources
-                total_nodes = sum(sn.n_nodes for sn in analysis.subnets)
-            else:
-                gather_specs = []
-                total_nodes = (
-                    max(int(sn.node_indices.max()) for sn in analysis.subnets) + 1
-                    if should_merge
-                    else analysis.subnets[0].n_nodes
-                )
-                for sn in analysis.subnets:
-                    gather_specs.append({
-                        "n_voi": len(sn.voi) // 3,
-                        "n_node": int(sn.n_nodes),
-                        "voi_offset": 0,
-                        "node_offset": 0,
-                        "node_indices": (
-                            sn.node_indices.astype(np.int32).tolist()
-                            if should_merge else None
-                        ),
-                    })
-            n_voi_g = len(analysis.subnets[0].voi) // 3
-            g_atts = [
-                (balloon_windkessel_specs or {}).get(mi) or self._monitor_attach_spec(
-                    mi, m, n_voi_g, total_nodes, analysis.dt,
-                    cadence_K=1,
-                    explicit_chunk_size=explicit_chunk_size,
-                    nstep=int(nstep),
-                    is_resuming=_skip_init,
-                    return_snapshot=_return_snapshot,
-                    complete_window_istep=(complete_window_isteps or {}).get(mi),
-                    gathered_window=bool(gathered_window_sources and mi in (complete_window_isteps or {})),
-                )
-                for mi, m in kernel_global
-            ]
-            if checked_projection_companions:
-                projections = [spec for spec in g_atts
-                               if spec["kind"] == 8 and not spec.get("complete_window")]
-                if projections and (_skip_init or _return_snapshot):
-                    key, scope = (("bw_projection_identities", "BalloonWindkessel")
-                                  if balloon_windkessel_specs else
-                                  ("coclock_projection_identities", "C++ co-clock global complete windows"))
-                    identities = {
-                        spec["slot"]: self._projection_attachment_identity(spec, n_voi_g)
-                        for spec in projections
-                    }
-                    if _skip_init and identities != (_pending_projection_sidecars or {}).get(key):
-                        raise ValueError(f"{scope} resume requires matching Projection snapshot identities")
-                    projection_sidecars[key] = identities
-            sim.set_global_monitors(gather_specs, g_atts)
-        else:
-            sim.set_global_monitors(
-                [{"n_voi": len(sn.voi) // 3, "n_node": int(sn.n_nodes),
-                  "voi_offset": 0, "node_offset": 0}
-                 for sn in analysis.subnets],
-                [],
-            )
-
-        # Restore kmon states on resume if provided
-        if _skip_init and local_window_specs and _pending_kmon_states is None:
-            raise ValueError("C++ Recorder complete windows require local monitor snapshot state")
-        if _pending_kmon_states is not None:
-            sim.set_monitor_states(_pending_kmon_states)
-        if _pending_kmon_global_states is not None:
-            sim.set_global_monitor_states(_pending_kmon_global_states)
-
-        if not _skip_init:
-            sim.monitor_begin_run()
-
-        # 3. Configure RNG (NumPy external chunked OR C++ Philox4x32-10)
-        stoch = [sn for sn in analysis.subnets if sn.is_stochastic]
-        use_philox = (rng_mode == "philox") and bool(stoch)
-        sim.set_rng_states([{"enabled": False} for _ in range(n_sn)])
-        if use_philox:
-            for si, sn in enumerate(analysis.subnets):
-                if sn.is_stochastic:
-                    gfun = np.sqrt(2.0 * sn.noise_nsig * sn.dt).astype(np.float32)
-                    seed = int(sn.noise_seed) & 0xFFFFFFFFFFFFFFFF
-                    sim.set_subnet_rng(
-                        si, seed, gfun, ntau=float(sn.noise_ntau))
-            if _pending_cpp_rng_states is not None:
-                sim.set_rng_states(_pending_cpp_rng_states)
-
-        if stoch and not use_philox:
-            noise_std = [
-                np.sqrt(2.0 * sn.noise_nsig * sn.dt) for sn in stoch
-            ]
-            rngs = []
-            sn_objs = {sn.name: s for sn, s in
-                       zip(analysis.subnets, network_set.subnets)}
-            for sn in stoch:
-                rngs.append(sn_objs[sn.name].scheme.noise.random_stream)
-
-        # 4. Lower separable stimuli to C++ `cph::stim_spec<W>` (with legacy fallback)
-        sim.clear_stim_specs()
-        legacy_by_sn = []
-        for si, sn in enumerate(analysis.subnets):
-            if sn.stimuli:
-                sp_list, leg_list = self._lower_subnet_stimuli(
-                    sn, analysis.dt, _step_offset + int(nstep))
-                if sp_list:
-                    sim.set_stim_specs(si, sp_list)
-                legacy_by_sn.append(leg_list)
-            else:
-                legacy_by_sn.append([])
-        stim_by_sn = self._build_legacy_stim_arrays(
-            analysis, legacy_by_sn, int(nstep), width,
-            step_offset=_step_offset)
-
-        global_calls = []
-        if not stoch or use_philox:
-            outs = sim.run(
-                int(nstep), cs, None, stim_by_sn,
-                need_tavg=bool(need_tavg), need_ctavg=bool(need_ctavg),
-            )
-            if kernel_global:
-                global_calls.append(sim.take_global_monitor_outputs())
-        else:
-            # Chunk-wise loop to draw NumPy MT19937 noise per chunk
-            remaining = int(nstep)
-            done = 0
-            chunk_results = []
-            while remaining > 0:
-                this_chunk = min(remaining, max(cs, 1))
-                noise_by_sn = [None] * n_sn
-                for sn, std, rng in zip(stoch, noise_std, rngs):
-                    dw = rng.randn(this_chunk, sn.n_svar, sn.n_nodes,
-                                   sn.n_modes)
-                    dw = dw * std[np.newaxis, :, np.newaxis, np.newaxis]
-                    nz = np.ascontiguousarray(
-                        np.repeat(dw[..., np.newaxis], width,
-                                  axis=4)).astype(np.float32)
-                    noise_by_sn[analysis.subnets.index(sn)] = nz
-                chunk_stim = (
-                    [None if sa is None
-                     else np.ascontiguousarray(sa[done:done + this_chunk])
-                     for sa in stim_by_sn]
-                    if stim_by_sn is not None else None
-                )
-                outs = sim.run(
-                    this_chunk, cs, noise_by_sn, chunk_stim,
-                    need_tavg=bool(need_tavg), need_ctavg=bool(need_ctavg),
-                )
-                if kernel_global:
-                    # The next native run clears these per-call output buffers.
-                    global_calls.append(sim.take_global_monitor_outputs())
-                chunk_results.append(outs)
-                done += this_chunk
-                remaining -= this_chunk
-            n_out = len(chunk_results[0])
-            all_outs = []
-            for idx_o in range(n_out):
-                if chunk_results[0][idx_o] is None:
-                    all_outs.append(None)
-                else:
-                    all_outs.append(
-                        np.concatenate([cr[idx_o] for cr in chunk_results], axis=0)
-                    )
-            outs = all_outs
-
-        # 5. Unpack per-subnet outputs and monitor streams
-        results = []
-        kernel_streams = {}
-        subnet_streams = {}
-        pos = 0
-        dt0_q = float(np.float32(analysis.dt))
-        for i, sn in enumerate(analysis.subnets):
-            raw_t = outs[pos]
-            raw_c = outs[pos + 1]
-            tavg = (
-                np.asarray(raw_t, dtype=np.float32)
-                if raw_t is not None else None
-            )
-            ctavg = (
-                np.asarray(raw_c, dtype=np.float32)
-                if raw_c is not None else None
-            )
-            if tavg is not None:
-                n_chunks = tavg.shape[0]
-            elif ctavg is not None:
-                n_chunks = ctavg.shape[0]
-            else:
-                n_chunks = (int(nstep) + cs - 1) // cs
-            steps_lo = _step_offset + np.arange(n_chunks) * cs + 1
-            steps_hi = _step_offset + np.minimum(
-                np.arange(n_chunks) * cs + cs, int(nstep))
-            times = (steps_lo + steps_hi) * 0.5 * dt0_q
-            results.append((times, tavg, ctavg))
-
-            pos += 2
-            for tag, key in sn_mon_map_idx[i]:
-                ts = np.asarray(outs[pos], dtype=np.float64)
-                dd = np.asarray(outs[pos + 1], dtype=np.float32)
-                pos += 2
-                if tag == "global_persn":
-                    kernel_streams.setdefault(key, [None] * n_sn)[i] = (ts, dd)
-                else:
-                    subnet_streams.setdefault(sn.name, []).append((key, (ts, dd)))
-
-        for (mi, _m), calls in zip(kernel_global, zip(*global_calls)):
-            if len(calls) == 1:
-                ts, dd = calls[0]
-            else:
-                times, data = zip(*calls)
-                ts, dd = np.concatenate(times), np.concatenate(data)
-            kernel_streams[mi] = [(ts, dd)]
-
-        return results, kernel_streams, subnet_streams, projection_sidecars
-
-    _V2_DERIVED_MODELS = frozenset({
-        "ReducedSetFitzHughNagumo",
-        "ReducedSetHindmarshRose",
-    })
-    _DEFAULT_REDUCED_SET_CACHE = {}  # base_name -> (packed_derived_f32, {trait: f64_arr})
-    _REDUCED_SET_DERIVED_TRAITS = {
-        "ReducedSetFitzHughNagumo": ("mu", "sigma", "a"),
-        "ReducedSetHindmarshRose": ("a", "b", "c", "d", "r", "s", "xo", "mu", "sigma"),
-    }
     _STRUCTURAL_MODEL_SWEEP_PARAMS = {
         "Hopfield": frozenset({"dynamic"}),
         "ReducedSetFitzHughNagumo": frozenset({"number_of_modes", "nu", "nv"}),
         "ReducedSetHindmarshRose": frozenset({"number_of_modes", "nu", "nv"}),
     }
-
-    @classmethod
-    def _default_reduced_set_reference(cls, base_name: str):
-        cached = cls._DEFAULT_REDUCED_SET_CACHE.get(base_name)
-        if cached is not None:
-            return cached
-        from tvb.simulator.models import stefanescu_jirsa as _sj
-        from . import dfungen as _dfungen
-        model_cls = getattr(_sj, base_name)
-        inst = model_cls()
-        inst.configure()
-        packed = np.ascontiguousarray(
-            _dfungen.pack_derived_data(inst), dtype=np.float32
-        )
-        traits = {
-            tname: np.asarray(getattr(inst, tname), dtype=np.float64).ravel().copy()
-            for tname in cls._REDUCED_SET_DERIVED_TRAITS.get(base_name, ())
-        }
-        entry = (packed, traits)
-        cls._DEFAULT_REDUCED_SET_CACHE[base_name] = entry
-        return entry
-
-    @classmethod
-    def _has_v2_only_model_or_topology(
-        cls,
-        network_set,
-        *,
-        allow_default_reduced_set: bool = False,
-    ):
-        """Return ``(True, reason)`` if *network_set* requires the v2 IR engine.
-
-        Flags:
-        - any cortical surface subnetwork (``surface``, ``local_connectivity``,
-          or ``surface_region_mapping``),
-        - any ``ReducedSet*`` model (when ``allow_default_reduced_set=False``),
-          or any non-default / ``number_of_modes != 3`` ``ReducedSet*`` model
-          (when ``allow_default_reduced_set=True`` for legacy v1 refusal),
-        - any combined-mode model whose derived data or mode count v1 ``Sim``
-          cannot execute accurately.
-        """
-        for sn in (getattr(network_set, "subnets", None) or ()):
-            sn_name = str(getattr(sn, "name", ""))
-            if (
-                getattr(sn, "surface", None) is not None
-                or getattr(sn, "local_connectivity", None) is not None
-                or getattr(sn, "surface_region_mapping", None) is not None
-            ):
-                return (
-                    True,
-                    f"Subnetwork '{sn_name}' uses a cortical surface topology "
-                    "(surface/local_connectivity/surface_region_mapping), which "
-                    "requires the v2 IR engine (run_network / run_ir / sweep / sweep_ir).",
-                )
-            model = getattr(sn, "model", None)
-            if model is None:
-                continue
-            mro_names = {c.__name__ for c in type(model).__mro__}
-            reduced_hits = mro_names & cls._V2_DERIVED_MODELS
-            if reduced_hits:
-                if not allow_default_reduced_set:
-                    return (
-                        True,
-                        f"Subnetwork '{sn_name}' uses {type(model).__name__}, which "
-                        "requires the v2 IR engine for runtime derived_data and "
-                        "dynamic number_of_modes.",
-                    )
-                n_modes = int(getattr(model, "number_of_modes", 1))
-                if n_modes != 3:
-                    return (
-                        True,
-                        f"Subnetwork '{sn_name}' uses {type(model).__name__} with "
-                        f"number_of_modes={n_modes} != 3; v1 Sim only supports baked "
-                        "3-mode defaults. Use run_network(..., return_snapshot=False), "
-                        "run_ir(), sweep(), or sweep_ir().",
-                    )
-                from . import dfungen as _dfungen
-                base_name = next(iter(reduced_hits))
-                default_arr, default_traits = cls._default_reduced_set_reference(base_name)
-                cur_arr = np.ascontiguousarray(
-                    _dfungen.pack_derived_data(model), dtype=np.float32
-                )
-                traits_match = True
-                for tname, def_val in default_traits.items():
-                    cur_val = np.asarray(getattr(model, tname), dtype=np.float64).ravel()
-                    if cur_val.shape != def_val.shape or not np.allclose(
-                        cur_val, def_val, rtol=1e-6, atol=1e-7
-                    ):
-                        traits_match = False
-                        break
-                if (
-                    not traits_match
-                    or cur_arr.size != default_arr.size
-                    or not np.allclose(cur_arr, default_arr, rtol=1e-6, atol=1e-7)
-                ):
-                    return (
-                        True,
-                        f"Subnetwork '{sn_name}' uses {type(model).__name__} with "
-                        "non-default derived parameters or matrices; v1 Sim uses baked "
-                        "default literals and would produce wrong trajectories. Use "
-                        "run_network(..., return_snapshot=False), run_ir(), sweep(), "
-                        "or sweep_ir().",
-                    )
-            elif getattr(model, "dfun_mode", None) == "combined":
-                n_modes = int(getattr(model, "number_of_modes", 1))
-                if not allow_default_reduced_set or n_modes != 3:
-                    return (
-                        True,
-                        f"Subnetwork '{sn_name}' uses combined-mode model "
-                        f"{type(model).__name__} (number_of_modes={n_modes}), which "
-                        "requires the v2 IR engine.",
-                    )
-        return False, ""
 
     @classmethod
     def _collect_projection_aliases(cls, network_set) -> set:
@@ -2169,306 +3269,6 @@ class CppHybridBackend:
                     except Exception:
                         pass
 
-    @staticmethod
-    def _needs_v2_ir(
-        nets,
-        param_grid=None,
-        monitors=None,
-        retain_traces: bool = True,
-    ) -> bool:
-        """Return True when a hybrid run or sweep requires the v2 IR engine.
-
-        Triggers if ANY of:
-        (a) any subnetwork carries cortical surface topology (``surface``,
-            ``local_connectivity``, or ``surface_region_mapping``),
-        (b) any subnetwork uses ``ReducedSetFitzHughNagumo`` or
-            ``ReducedSetHindmarshRose`` (needs runtime ``derived_data`` and
-            derived-recompute sweep overrides) or a combined-mode model,
-        (c) ``param_grid`` sweeps a projection scale (``{proj}.scale``),
-            stimulus scale (``{subnet}.stim.{idx}.scale`` /
-            ``{subnet}.stim.scale``), per-node parameter (``{subnet}.{p}[i]``),
-            or ``DerivedRecompute`` parameter, or
-        (d) ``retain_traces`` is ``False`` with non-``tavg`` monitors
-            (``bold``, ``raw``, ``subsample``), or ``BoldRegionROI`` is used.
-        """
-        from collections.abc import Mapping
-
-        v2_only, _ = CppHybridBackend._has_v2_only_model_or_topology(
-            nets, allow_default_reduced_set=False
-        )
-        if v2_only:
-            return True
-
-        subnets = list(getattr(nets, "subnets", None) or ())
-        subnet_by_name = {str(getattr(sn, "name", "")): sn for sn in subnets}
-
-        if monitors is not None:
-            if isinstance(monitors, str):
-                if not retain_traces and monitors in ("bold", "raw", "subsample"):
-                    return True
-            else:
-                from tvb.simulator.monitors import (
-                    AfferentCoupling,
-                    Bold,
-                    BoldRegionROI,
-                    Raw,
-                    SubSample,
-                )
-                for m in monitors:
-                    if isinstance(m, BoldRegionROI):
-                        return True
-                    if not retain_traces:
-                        if isinstance(m, str) and m in ("bold", "raw", "subsample"):
-                            return True
-                        if isinstance(m, (Bold, SubSample)) or (
-                            isinstance(m, Raw) and not isinstance(m, AfferentCoupling)
-                        ):
-                            return True
-
-        if param_grid and isinstance(param_grid, Mapping):
-            proj_aliases = CppHybridBackend._collect_projection_aliases(nets)
-
-            ir_mod = getattr(_cpp_hybrid, "ir", None)
-            classify_fn = getattr(ir_mod, "classify_sweep_param", None)
-            derived_cls = getattr(
-                getattr(ir_mod, "SweepParamClass", None), "DerivedRecompute", None
-            )
-
-            for raw_key in param_grid.keys():
-                key = str(raw_key)
-                parts = key.split(".")
-                if (
-                    len(parts) in (3, 4)
-                    and parts[0] in subnet_by_name
-                    and parts[1] == "stim"
-                    and parts[-1] == "scale"
-                ):
-                    return True
-                if "." in key:
-                    proj_key, attr = key.rsplit(".", 1)
-                    if attr == "scale" and (
-                        proj_key in proj_aliases
-                        or any(a.endswith("." + proj_key) for a in proj_aliases)
-                    ):
-                        return True
-                    sname, raw_param = key.split(".", 1)
-                    if sname in subnet_by_name and "." not in raw_param:
-                        if raw_param.endswith("]") and "[" in raw_param:
-                            return True
-                        if classify_fn is not None and derived_cls is not None:
-                            sn_model = getattr(subnet_by_name[sname], "model", None)
-                            if sn_model is not None:
-                                param_base = raw_param.split("[", 1)[0]
-                                try:
-                                    if (
-                                        classify_fn(type(sn_model).__name__, param_base)
-                                        == derived_cls
-                                    ):
-                                        return True
-                                except Exception:
-                                    pass
-
-        return False
-
-    def _run_network_v2(
-        self,
-        network_set: NetworkSet,
-        nstep: int,
-        chunk_size: int = None,
-        initial_states: Optional[list] = None,
-        monitors: Optional[list] = None,
-        rng_mode: str = "numpy",
-        subnet_monitors: Optional[dict] = None,
-    ):
-        """Execute ``run_network`` via v2 IR while matching v1 return contracts."""
-        from . import ir_adapters as _ir_adapters
-        from tvb.simulator.backend.hybrid_common import _validate_multi_dt
-        from tvb.simulator.monitors import (
-            AfferentCoupling,
-            AfferentCouplingTemporalAverage,
-            Bold,
-            BoldRegionROI,
-            GlobalAverage,
-            Raw,
-            SpatialAverage,
-            SubSample,
-            TemporalAverage,
-        )
-
-        if rng_mode not in ("numpy", "philox"):
-            raise ValueError(
-                f"Unsupported rng_mode {rng_mode!r}; expected 'numpy' or 'philox'."
-            )
-        self._validate_monitors(monitors, chunk_size)
-
-        ir = _cpp_hybrid.ir
-        dt0 = _validate_multi_dt(network_set)
-        subnets = list(network_set.subnets)
-        n_sn = len(subnets)
-        profile = ir.ScientificProfile.HybridLegacy
-        same_dt = len({float(sn.scheme.dt) for sn in subnets}) <= 1
-
-        sn_mon_dict = None
-        if subnet_monitors is not None:
-            if isinstance(subnet_monitors, dict):
-                sn_mon_dict = {
-                    str(k): list(v or ()) for k, v in subnet_monitors.items()
-                }
-            else:
-                sn_mon_dict = {
-                    sn.name: list(ml or ())
-                    for sn, ml in zip(subnets, subnet_monitors)
-                    if ml
-                }
-
-        spec_list = []
-        mon_groups = []
-        want_master_zoh = False
-        if monitors is None:
-            want_master_zoh = True
-            for si in range(n_sn):
-                ms_raw = ir.MonitorSpec()
-                ms_raw.kind = ir.MonitorKind.Raw
-                ms_raw.scope = ir.MonitorScope.Local
-                ms_raw.subnet_idx = si
-                ms_raw.sample_mode = ir.SampleMode.Point
-                ms_raw.mode_reduction = ir.ModeReduction.Sum
-                ms_raw.hybrid_legacy_timestamps = True
-
-                ms_coup = ir.MonitorSpec()
-                ms_coup.kind = ir.MonitorKind.AfferentCoupling
-                ms_coup.scope = ir.MonitorScope.Local
-                ms_coup.subnet_idx = si
-                ms_coup.sample_mode = ir.SampleMode.Point
-                ms_coup.mode_reduction = ir.ModeReduction.Sum
-                ms_coup.post_step = False
-                ms_coup.hybrid_legacy_timestamps = True
-
-                spec_list.extend([ms_raw, ms_coup])
-        else:
-            same_voi = len({len(sn.model.variables_of_interest) for sn in subnets}) <= 1
-            can_merge = (
-                n_sn > 1
-                and same_voi
-                and same_dt
-                and all(getattr(sn, "node_indices", None) is not None for sn in subnets)
-            )
-            default_sn = subnets[0] if n_sn == 1 else None
-            if (
-                not same_dt
-                and monitors
-                and all(
-                    isinstance(m, Raw) and not isinstance(m, AfferentCouplingTemporalAverage)
-                    for m in monitors
-                )
-            ):
-                want_master_zoh = True
-            for mon in monitors:
-                if isinstance(mon, ir.MonitorSpec):
-                    spec_list.append(mon)
-                    mon_groups.append(1)
-                    continue
-                is_afferent = isinstance(
-                    mon, (AfferentCoupling, AfferentCouplingTemporalAverage)
-                )
-                is_persubnet_mon = (
-                    is_afferent
-                    or (
-                        isinstance(mon, (Raw, SubSample, TemporalAverage, Bold))
-                        and not isinstance(mon, BoldRegionROI)
-                    )
-                )
-                is_unmerged_agg = (
-                    isinstance(mon, GlobalAverage) and not can_merge
-                ) or (
-                    isinstance(mon, SpatialAverage) and not can_merge and not same_voi
-                )
-                split_local = n_sn > 1 and (is_persubnet_mon or is_unmerged_agg)
-                if split_local:
-                    for si, sn_obj in enumerate(subnets):
-                        spec_list.append(
-                            _ir_adapters._lower_monitor(
-                                mon,
-                                profile=profile,
-                                scope=ir.MonitorScope.Local,
-                                subnet_idx=si,
-                                mode_reduction=ir.ModeReduction.Sum,
-                                dt_fallback=float(sn_obj.scheme.dt),
-                                rng_mode=rng_mode,
-                                subnet_hint=sn_obj,
-                            )
-                        )
-                    mon_groups.append(n_sn)
-                else:
-                    spec_list.append(
-                        _ir_adapters._lower_monitor(
-                            mon,
-                            profile=profile,
-                            scope=ir.MonitorScope.Global,
-                            subnet_idx=0,
-                            mode_reduction=ir.ModeReduction.Sum,
-                            dt_fallback=dt0,
-                            rng_mode=rng_mode,
-                            subnet_hint=default_sn,
-                        )
-                    )
-                    mon_groups.append(1)
-
-        flat_outs = _ir_adapters.run_hybrid_slice(
-            network_set,
-            int(nstep),
-            initial_states=initial_states,
-            monitors=spec_list,
-            profile=profile,
-            rng_mode=rng_mode,
-            subnet_monitors=sn_mon_dict,
-            master_grid_zoh=want_master_zoh,
-        )
-
-        pos = 0
-        if monitors is None:
-            raw_outputs = []
-            for _ in range(n_sn):
-                t_y, y = flat_outs[pos]
-                _, c = flat_outs[pos + 1]
-                pos += 2
-                raw_outputs.append((
-                    np.asarray(t_y, dtype=np.float64),
-                    np.asarray(y, dtype=np.float32),
-                    np.asarray(c, dtype=np.float32),
-                ))
-            cs = int(chunk_size) if chunk_size is not None else 1
-            if cs > 1 and int(nstep) > 0:
-                raw_outputs = _aggregate_raw_outputs(raw_outputs, cs)
-            outputs = raw_outputs
-        else:
-            outputs = []
-            for cnt in mon_groups:
-                group = []
-                for _ in range(cnt):
-                    t_m, y_m = flat_outs[pos]
-                    pos += 1
-                    group.append((
-                        np.asarray(t_m, dtype=np.float64),
-                        np.asarray(y_m, dtype=np.float32),
-                    ))
-                outputs.append(group)
-
-        if subnet_monitors is not None:
-            subnet_results = {}
-            for sname, mlist in sn_mon_dict.items():
-                sn_list = []
-                for _ in mlist:
-                    t_s, y_s = flat_outs[pos]
-                    pos += 1
-                    sn_list.append((
-                        np.asarray(t_s, dtype=np.float64),
-                        np.asarray(y_s, dtype=np.float32),
-                    ))
-                subnet_results[sname] = sn_list
-            return outputs, subnet_results
-        return outputs
-
     def run_network(
         self,
         network_set: NetworkSet,
@@ -2482,30 +3282,18 @@ class CppHybridBackend:
         subnet_monitors: Optional[dict] = None,
         **kwargs,
     ):
-        """Run a hybrid simulation with the C++ backend.
+        """Run a hybrid simulation on the C++ v2 IR backend.
 
-        Equivalent to ``self.compile(network_set).run(nstep, ...)`` (routing
-        through the v2 IR engine when required by surface ``local_connectivity``,
-        ``ReducedSet*`` models, or v2-only monitors).
+        Equivalent to ``self.compile(network_set).run(nstep, ...)``.
         """
         if monitors is not None and any(isinstance(m, BalloonWindkessel) for m in monitors):
             # Reject unsupported topology before compiling a model that might
             # itself be unsupported. Compiled runs also check native geometry.
             if any(sn.model.number_of_modes != 1 for sn in network_set.subnets):
                 raise NotImplementedError("BalloonWindkessel requires one source mode")
-        if not kwargs.get("return_snapshot") and self._needs_v2_ir(
-            network_set, monitors=monitors
-        ):
-            return self._run_network_v2(
-                network_set,
-                nstep=nstep,
-                chunk_size=chunk_size,
-                initial_states=initial_states,
-                monitors=monitors,
-                rng_mode=rng_mode,
-                subnet_monitors=subnet_monitors,
-            )
-        cn = self.compile(network_set, print_source=print_source)
+        cn = self.compile(
+            network_set, print_source=print_source, debug_nojit=debug_nojit
+        )
         return cn.run(
             nstep, chunk_size, initial_states, monitors,
             rng_mode=rng_mode, subnet_monitors=subnet_monitors, **kwargs,

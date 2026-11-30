@@ -790,8 +790,8 @@ def test_merge_guard_requires_equal_dt():
     ns_diff = _mergeable_net(equal_dt=False)
     ns_eq = _mergeable_net(equal_dt=True)
     backend = CppHybridBackend()
-    assert not _can_merge_subnets(backend._analyse(ns_diff).subnets)
-    assert _can_merge_subnets(backend._analyse(ns_eq).subnets)
+    assert not _can_merge_subnets(backend.compile(ns_diff)._analysis.subnets)
+    assert _can_merge_subnets(backend.compile(ns_eq)._analysis.subnets)
 
     cpp_diff = backend.compile(ns_diff).run(nstep, monitors=[mon])
     # Eligible GlobalAverage stages one gathered C++ window stream.
@@ -832,26 +832,26 @@ def test_resume_split_matches_continuous_oracle():
 # ---------------------------------------------------------------------------
 
 def test_cpp_topology_cache_key_includes_dt_vector():
-    """Decision 12: the cpp_hybrid compiled-kernel topology key embeds each
-    subnet's dt and k, so a dt-vector change invalidates the C++ kernel cache
-    while topologically identical networks (same dt vector) keep one key."""
+    """Decision 12: the cpp_hybrid compiled-network hash embeds each
+    subnet's dt and K, so a dt-vector change invalidates the C++ kernel cache
+    while topologically identical networks (same dt vector) keep one hash."""
     cpp = CppHybridBackend()
     keys, dtks = [], []
     for dts in [(0.01, 0.01), (0.01, 0.02), (0.02, 0.01)]:
         ns = _coupled_net(dts[0], dts[1], delay_steps=1, scale=0.01)
-        analysis = cpp._analyse(ns)
-        keys.append(cpp._topology_key(analysis))
-        dtks.append([(float(sn.dt), int(sn.k)) for sn in analysis.subnets])
-    assert keys[0] != keys[1], "cpp topology key must cover the dt vector"
-    assert keys[1] != keys[2], "cpp topology key must cover the dt vector"
-    # the differing key material is the per-subnet dt/k pair
+        compiled = cpp.compile(ns)
+        keys.append(int(compiled._compiled_net.network_hash))
+        dtks.append([(float(sn.dt), int(sn.K)) for sn in compiled._compiled_net.subnets])
+    assert keys[0] != keys[1], "cpp network_hash must cover the dt vector"
+    assert keys[1] != keys[2], "cpp network_hash must cover the dt vector"
+    # the differing key material is the per-subnet dt/K pair
     assert dtks[0] == [(0.01, 1), (0.01, 1)]
     assert dtks[1] == [(0.01, 1), (0.02, 2)]
     assert dtks[2] == [(0.02, 2), (0.01, 1)]
     assert len({tuple(d) for d in dtks}) == 3
-    # identical topologies (identical dt vectors) keep the same key
+    # identical topologies (identical dt vectors) keep the same hash
     ns_again = _coupled_net(0.01, 0.02, delay_steps=1, scale=0.01)
-    assert cpp._topology_key(cpp._analyse(ns_again)) == keys[1]
+    assert int(cpp.compile(ns_again)._compiled_net.network_hash) == keys[1]
 
 
 @pytest.mark.parametrize("projection_kind", ["inter", "intra"])

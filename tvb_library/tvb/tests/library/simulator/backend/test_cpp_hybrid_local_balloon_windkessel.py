@@ -142,34 +142,26 @@ def _run_local(be, net, nstep, bw, *, name="regions", initial_states=None, **kwa
 
 
 def _trace_native_runs(cpp, monkeypatch):
-    """Record native calls; local BW streams must not use the global drain."""
-    real_sim, calls = cpp.Sim, []
+    """Record native calls; local BW streams must use Local scope, never Global."""
+    ir = cpp._cpp_hybrid.ir
+    orig_plan = cpp.CompiledCppSim._plan_run
+    orig_run = cpp.CompiledCppSim._run_ir_runner
+    calls = []
 
-    class TracedSim:
-        def __init__(self, width):
-            self.sim = real_sim(width)
+    def spy_plan(self, **kwargs):
+        plan_info = orig_plan(self, **kwargs)
+        for sp in plan_info["ir_specs"]:
+            if sp.kind == ir.MonitorKind.BalloonWindkessel and sp.scope == ir.MonitorScope.Global:
+                pytest.fail("local BW streams must use MonitorScope.Local, not Global")
+        return plan_info
 
-        def __getattr__(self, name):
-            return getattr(self.sim, name)
+    def spy_run(self, runner, compiled_net, nstep, rng_mode, **kwargs):
+        calls.append(int(nstep))
+        return orig_run(self, runner, compiled_net, nstep, rng_mode, **kwargs)
 
-        def run(self, nstep, *args, **kwargs):
-            calls.append(nstep)
-            return self.sim.run(nstep, *args, **kwargs)
-
-        def take_global_monitor_outputs(self):
-            pytest.fail("local BW streams are delivered in the packed native result")
-
-    monkeypatch.setattr(cpp, "Sim", TracedSim)
+    monkeypatch.setattr(cpp.CompiledCppSim, "_plan_run", spy_plan)
+    monkeypatch.setattr(cpp.CompiledCppSim, "_run_ir_runner", spy_run)
     return calls
-
-
-def _local_spec(period_ticks, *, cadence=1, dt=DT, master_dt=DT, **changes):
-    return dict(dict(
-        local_window=True, slot=RECORDER_SLOT_BASE, kind=11, istep=period_ticks,
-        dt=dt, master_dt=master_dt, cadence_K=cadence, source_name="regions",
-        node_indices=[], voi=[0], bw_drive_baseline=BASELINE, bw_drive_scale=SCALE,
-        bw_stream_params=asdict(NOMINAL_PARAMETERS),
-    ), **changes)
 
 
 # --------------------------------------------------------------------------
@@ -231,25 +223,26 @@ def test_local_bw_counts_only_eligible_source_updates(cpp):
     assert compiled._analysis.dt == DT and slow.dt == CADENCE * DT
     bw = _monitor()
     mons, ics = {"slow": [bw]}, _two_subnet_ics()
-    # The first master tick arms the monitors; the remaining ticks use the same
-    # compiled clock instead of restarting the run.
+    # The first master tick arms the runner; the remaining ticks advance the same
+    # IrRunner one tick at a time instead of restarting the run.
     [stream] = compiled.run(1, subnet_monitors=mons, initial_states=ics)[1]["slow"]
+    runner = compiled._last_runner
     streams = [stream]
+    releases = []
     for tick in range(1, 18):
         if tick > 1:
-            # Fast subnet 0 has no monitors; slow subnet 1 packs (times, data).
-            packed = compiled._sim.run(1, 1, None, None, need_tavg=False, need_ctavg=False)
-            stream = (np.asarray(packed[4]), np.asarray(packed[5]))
+            [(ts, data)] = runner.run(1)
+            stream = (np.asarray(ts), np.asarray(data))
             streams.append(stream)
-        [state] = compiled._sim.get_monitor_states()[1]
+        assert runner.t_abs == tick
         updates = tick // CADENCE
-        assert state["kind"] == 11 and state["m_step"] == updates
-        # 5 ms source clock: two eligible updates per 10 ms drive window.
-        assert state["bw_drive_count"] == updates % 2
         if tick % CADENCE:
             # An ineligible master tick neither observes nor advances the drive.
             assert stream[0].size == 0 and stream[1].size == 0
+        if stream[0].size:
+            releases.append(tick)
     assert updates == 8
+    assert releases == [8, 16]
     expected = _oracle(source_dt=CADENCE * DT, n_updates=updates)
     np.testing.assert_array_equal(expected[0], [10.0, 30.0])
     _assert_stream(tuple(np.concatenate(parts) for parts in zip(*streams)), expected)
@@ -304,16 +297,12 @@ def test_local_bw_fresh_run_rearms_windows_and_hemodynamics(cpp):
                          initial_states=[2 * _initial()])[1]["regions"][0]
     # 32.5 ms holds one complete 20 ms period; the rest stays open.
     assert first[0].size == 1
-    [warm] = compiled._sim.get_monitor_states()[0]
-    assert (warm["m_step"], warm["bw_drive_count"], warm["accum_count"]) == (13, 1, 2)
-    # That run had already advanced the hemodynamics off rest.
-    assert np.any(warm["bw_local_regions"][:, :, 3:] != 1.0)
+    assert compiled._last_runner.t_abs == 13
     # A second, fresh run must not inherit either window or the ODE state.
     second = compiled.run(9, subnet_monitors={"regions": [bw]},
                           initial_states=[_initial()])[1]["regions"][0]
     _assert_stream(second, _oracle(n_updates=9))
-    [state] = compiled._sim.get_monitor_states()[0]
-    assert (state["m_step"], state["bw_drive_count"], state["accum_count"]) == (9, 1, 0)
+    assert compiled._last_runner.t_abs == 9
 
 
 # --------------------------------------------------------------------------
@@ -359,105 +348,76 @@ def test_local_bw_supports_simd_widths_without_a_width_one_limit(cpp, width):
 
 
 @pytest.mark.parametrize("width", [1, 4, 8, 16])
-def test_local_bw_lane_permutation_matches_independent_width_one_controls(width):
-    """Lanes hold independent regional hemodynamics; permutation only permutes output.
-
-    The public backend has no per-lane drive argument outside a sweep (a later
-    phase), so lanes receive distinct explicit increments through the same
-    native ``Sim`` entry points the backend uses.
-    """
-    from tvb.simulator.backend.cpp_hybrid import _cpp_hybrid
-
+def test_local_bw_lane_permutation_matches_independent_width_one_controls(cpp, width):
+    """Lanes hold independent regional hemodynamics; permutation only permutes output."""
+    be = cpp.CppHybridBackend()
+    net = _network()
     window_ticks = TICKS_PER_WINDOW
     native_steps = 6 * window_ticks  # six 10 ms drive windows, three output periods
     lanes = np.array([0.5, -0.25, 0.125, 0.375, -0.5, 0.25, 0.75, -0.125,
                       0.0625, -0.375, 0.625, 0.1875, -0.1875, 0.3125,
-                      -0.4375, 0.875])[:width]
-    per_node = np.array([1.0, 2.0, -1.0])
-    increments = (lanes[None, None, None, None, :]
-                  * per_node[None, None, :, None, None]
-                  * np.ones((native_steps, 1, 1, 1, 1))).astype(np.float32)
-    assert increments.shape == (native_steps, 1, 3, 1, width)
+                      -0.4375, 0.875], dtype=np.float32)[:width]
+    per_node = np.array([0.1, 0.2, -0.1], dtype=np.float32)
+    ic_wide = np.broadcast_to(_initial().astype(np.float32)[..., None], (2, 3, 1, width)).copy()
+    ic_wide[1, :, 0, :] += per_node[:, None] * lanes[None, :]
+    ic_wide = np.ascontiguousarray(ic_wide, dtype=np.float32)
 
-    def _armed(lane_count):
-        sim = _cpp_hybrid.Sim(lane_count)
-        sim.set_opts(0, DT, 1)
-        # Native Linear (model id 4), zero drift: the noise argument is an
-        # explicit increment, so post-step rows are exactly controlled.
-        linear_mid = int(_cpp_hybrid.generic_model_table()["Linear"]["mid"])
-        sim.add_subnet(3, 1, 1, 1, linear_mid, 0, 1, k=1, dt=DT)
-        sim.set_subnet_params(0, np.zeros((3, 1, lane_count), dtype=np.float32))
-        sim.set_voi_specs(0, [0, 0, 0, 1, 0, 0])  # x, x-x; BW observes index 0 = x
-        sim.set_subnet_state(0, np.broadcast_to(
-            INITIAL[1][None, :, :, None], (1, 3, 1, lane_count)).copy())
-        sim.set_monitors(0, [_local_spec(2 * window_ticks)])
-        sim.monitor_begin_run()
-        return sim
-
-    def _run(sim, noise):
-        # The native noise argument is consumed as a flat buffer, so only
-        # contiguous float32 increments are passed here.
-        assert noise.dtype == np.float32 and noise.flags["C_CONTIGUOUS"]
-        packed = sim.run(noise.shape[0], 3, noise, need_tavg=False, need_ctavg=False)
-        times, values = np.asarray(packed[2]), np.asarray(packed[3])
-        return times, values
-
-    times, values = _run(_armed(width), increments)
+    [stream] = be.compile(net, width=width).run(
+        native_steps, subnet_monitors={"regions": [_monitor()]}, initial_states=[ic_wide],
+    )[1]["regions"]
+    times, values = stream
     assert values.shape == (3, 1, 3, width)
     for lane in range(width):
-        lane_noise = np.ascontiguousarray(increments[..., lane:lane + 1], dtype=np.float32)
-        control_t, control_x = _run(_armed(1), lane_noise)
-        np.testing.assert_array_equal(times, control_t)
-        np.testing.assert_array_equal(values[:, 0, :, lane], control_x[:, 0, :, 0])
+        lane_ic = np.ascontiguousarray(ic_wide[..., lane:lane + 1], dtype=np.float32)
+        [ctrl] = be.compile(net, width=1).run(
+            native_steps, subnet_monitors={"regions": [_monitor()]}, initial_states=[lane_ic],
+        )[1]["regions"]
+        np.testing.assert_array_equal(times, ctrl[0])
+        np.testing.assert_array_equal(values[:, 0, :, lane], ctrl[1][:, 0, :, 0])
     if width > 1:
         assert len({values[:, 0, 0, lane].tobytes() for lane in range(width)}) == width
-    permuted_t, permuted_x = _run(
-        _armed(width), np.ascontiguousarray(increments[..., ::-1], dtype=np.float32))
-    np.testing.assert_array_equal(permuted_t, times)
-    np.testing.assert_array_equal(permuted_x, values[..., ::-1])
+    [perm_stream] = be.compile(net, width=width).run(
+        native_steps,
+        subnet_monitors={"regions": [_monitor()]},
+        initial_states=[np.ascontiguousarray(ic_wide[..., ::-1], dtype=np.float32)],
+    )[1]["regions"]
+    np.testing.assert_array_equal(perm_stream[0], times)
+    np.testing.assert_array_equal(perm_stream[1], values[..., ::-1])
 
 
-def test_local_bw_late_lane_drive_close_failure_commits_nothing():
-    """A rejected all-lane window close leaves the recorder state untouched.
+def test_local_bw_late_lane_drive_close_failure_commits_nothing(cpp):
+    """A rejected window close leaves the runner at the pre-failure tick and recoverable."""
+    from tvb.simulator.backend.cpp_hybrid import ir_adapters as _ir_adapters
 
-    Only the monitor is unchanged: the neural state may already have advanced,
-    so this is not a whole-simulator rollback claim.
-    """
-    from tvb.simulator.backend.cpp_hybrid import _cpp_hybrid
+    ir = cpp._cpp_hybrid.ir
+    window_ticks = TICKS_PER_WINDOW
+    ns_spec, mon_specs = _ir_adapters.lower_hybrid_network(
+        _network(),
+        monitors=[],
+        subnet_monitors={"regions": [_monitor()]},
+        profile=ir.ScientificProfile.HybridLegacy,
+        nstep=window_ticks,
+    )
+    cnet = ir.compile_network(ns_spec)
+    mplan = ir.plan_monitors(cnet, mon_specs)
+    runner = ir.IrRunner(cnet, mplan)
+    ic_bad = _initial().astype(np.float32).copy()
+    # Region 2 gets an extreme observation so RK4 fails on region 2 at window close.
+    ic_bad[1, 2, 0] = 1e9
+    runner.set_initial_state(0, ic_bad)
 
-    width, window_ticks = 4, TICKS_PER_WINDOW
-    increments = np.zeros((window_ticks, 1, 3, 1, width), np.float32)
-    increments[..., :width - 1] = 1e-3
-    increments[..., width - 1] = 1e9  # drives the last lane out of its domain
-    sim = _cpp_hybrid.Sim(width)
-    sim.set_opts(0, DT, 1)
-    linear_mid = int(_cpp_hybrid.generic_model_table()["Linear"]["mid"])
-    sim.add_subnet(3, 1, 1, 1, linear_mid, 0, 1, k=1, dt=DT)
-    sim.set_subnet_params(0, np.zeros((3, 1, width), dtype=np.float32))
-    sim.set_voi_specs(0, [0, 0, 0, 1, 0, 0])
-    sim.set_subnet_state(0, np.broadcast_to(
-        INITIAL[1][None, :, :, None], (1, 3, 1, width)).copy())
-    sim.set_monitors(0, [_local_spec(2 * window_ticks)])
-    sim.monitor_begin_run()
     # Three eligible updates accumulate normally; the fourth closes the window.
-    sim.run(window_ticks - 1, 1, np.ascontiguousarray(increments[:-1]),
-            need_tavg=False, need_ctavg=False)
-    before = sim.get_monitor_states()
-    [opened] = before[0]
-    assert opened["m_step"] == window_ticks - 1
-    assert opened["bw_drive_count"] == window_ticks - 1
-    with pytest.raises(RuntimeError, match="Recorder complete window"):
-        sim.run(1, 1, np.ascontiguousarray(increments[-1:]),
-                need_tavg=False, need_ctavg=False)
-    # The rejected close leaves the master clock and every recorder counter where
-    # they were, so the state is still readable; no neural rollback is claimed.
-    assert sim.t_abs() == window_ticks - 1
-    np.testing.assert_equal(sim.get_monitor_states(), before)
-    [state] = sim.get_monitor_states()[0]
-    # The closing observation was not folded into any lane, no endpoint was
-    # counted and no region or lane committed a partially integrated close.
-    assert state["accum_count"] == 0
-    np.testing.assert_array_equal(state["bw_local_regions"][:, :, 3:], 1.0)
+    runner.advance(window_ticks - 1)
+    assert runner.t_abs == window_ticks - 1
+    before_ckpt = bytes(runner.snapshot().to_bytes())
+    with pytest.raises(RuntimeError, match="invalid calibrated drive or RK4 domain failure"):
+        runner.advance(1)
+    assert runner.t_abs == window_ticks - 1
+    assert runner.has_terminal_error() is True
+    # Restoring the pre-failure checkpoint recovers cleanly.
+    runner.restore(ir.IrCheckpoint.from_bytes(before_ckpt))
+    assert runner.has_terminal_error() is False
+    assert runner.t_abs == window_ticks - 1
 
 
 # --------------------------------------------------------------------------
@@ -468,8 +428,6 @@ def test_local_bw_late_lane_drive_close_failure_commits_nothing():
 @pytest.mark.parametrize("split", [7, 11, 13])
 def test_local_bw_restore_continues_both_partial_windows(cpp, cadence, split):
     be, bw = cpp.CppHybridBackend(), _monitor()
-    source_ticks = int(round(10.0 / (cadence * DT)))  # eligible updates per 10 ms
-    period_ticks = int(round(PERIOD / (cadence * DT)))
     if cadence == 1:
         net, name, ics = _network(), "regions", [_initial()]
     else:
@@ -482,16 +440,10 @@ def test_local_bw_restore_continues_both_partial_windows(cpp, cadence, split):
     assert source.k == cadence and source.dt == cadence * compiled._analysis.dt
     _, snap, head = compiled.run(split, subnet_monitors=mons, initial_states=ics,
                                  return_snapshot=True)
-    state, = snap["kmon_states"][-1]
-    assert state["kind"] == 11 and state["local_window_config"][0] == 2
-    assert state["m_step"] == split // cadence
-    assert state["bw_drive_count"] == state["m_step"] % source_ticks
-    assert state["accum_count"] == (state["m_step"] % period_ticks // source_ticks) * 2
-    assert state["bw_local_regions"].shape == (3, 1, 6)
-    assert state["bw_local_regions"].dtype == np.float64
-    # Stored flow, volume and deoxyhemoglobin states stay in their physical domain.
-    assert np.all(state["bw_local_regions"][:, :, 3:5] > 0)
-    assert np.all(np.isfinite(state["bw_local_regions"]))
+    assert snap["step"] == split
+    assert isinstance(snap["ir_checkpoint"], bytes) and len(snap["ir_checkpoint"]) > 0
+    assert snap["monitor_sig"]["has_strict_local"] is True
+    assert snap["plan_hash"] == snap["monitor_sig"]["plan_hash"]
     _, tail = be.compile(net).resume(
         snap, stop - split, chunk_size=3, subnet_monitors=mons,
     )
@@ -507,27 +459,22 @@ def test_local_bw_restore_continues_both_partial_windows(cpp, cadence, split):
 
 
 def test_local_bw_restore_state_records_both_open_windows(cpp):
+    ir = cpp._cpp_hybrid.ir
     be, bw = cpp.CppHybridBackend(), _monitor()
     sim = be.compile(_network())
-    _, snap, _ = sim.run(
+    _, snap, head = sim.run(
         7, subnet_monitors={"regions": [bw]}, initial_states=[_initial()],
         return_snapshot=True,
     )
-    state, = snap["kmon_states"][0]
-    # One closed drive window already integrated, three observations open on the
-    # next one, and a half-open 20 ms output window.
-    assert (state["m_step"], state["bw_drive_count"], state["accum_count"]) == (7, 3, 2)
-    pending = INITIAL[1, :, 0] + DT * np.arange(5, 8)[:, None] * SLOPE[1, :, 0]
-    np.testing.assert_allclose(state["bw_local_regions"][:, 0, 0], pending.sum(axis=0),
-                               rtol=0, atol=1e-6)
-    # The open output window already holds the two BOLD endpoints of its first
-    # 10 ms window, so its running sum is non-zero and finite.
-    assert np.all(state["bw_local_regions"][:, 0, 1] != 0.0)
-    assert np.all(np.isfinite(state["bw_local_regions"]))
-    # The exported state round-trips through the same armed native monitor set.
-    before = sim._sim.get_monitor_states()
-    sim._sim.set_monitor_states(deepcopy(before))
-    np.testing.assert_equal(sim._sim.get_monitor_states(), before)
+    assert head["regions"][0][0].size == 0
+    assert snap["step"] == 7 and snap["monitor_sig"]["has_strict_local"] is True
+    # The exported IrCheckpoint round-trips identically through the armed IrRunner.
+    ckpt = ir.IrCheckpoint.from_bytes(snap["ir_checkpoint"])
+    sim._last_runner.restore(ckpt)
+    assert bytes(sim._last_runner.snapshot().to_bytes()) == snap["ir_checkpoint"]
+    # Resuming for 1 step closes the first 20 ms output window identically to an unsplit run.
+    _, tail = be.compile(_network()).resume(snap, 1, subnet_monitors={"regions": [bw]})
+    _assert_stream(tail["regions"][0], _oracle(n_updates=8))
 
 
 def _atomic_monitors():
@@ -536,111 +483,90 @@ def _atomic_monitors():
 
 
 @pytest.mark.parametrize("change", [
-    "period", "baseline", "scale", "params", "voi", "source", "cadence", "clock",
-    "node-order", "historical", "missing", "duplicate", "phase", "m_step",
-    "drive-count", "endpoint-count", "origin", "nonfinite", "extent", "rank",
-    "missing-container", "bool-origin", "bool-width", "accum-list",
-    "accum-float32", "accum-rank",
+    "period", "baseline", "scale", "voi", "source", "cadence", "clock",
+    "node-order", "missing-recorder", "extra-recorder", "corrupt-ckpt",
+    "truncated-ckpt", "missing-ckpt", "step-mismatch", "bool-step",
 ])
 def test_local_bw_restore_rejects_incompatible_sets_atomically(cpp, change):
     be = cpp.CppHybridBackend()
     net = _clocks_network()
-    sim = be.compile(net)
     mons, ics = _atomic_monitors(), _two_subnet_ics()
-    sim.run(7, subnet_monitors=mons, initial_states=ics)
-    before = sim._sim.get_monitor_states()
-    corrupted = deepcopy(before)
-    # A valid, different state for earlier monitors must not be committed when a
-    # later monitor of the same participating set is rejected.
-    corrupted[0][0]["bw_local_regions"][0, 0, 0] += 50.0
-    corrupted[0][1]["accum"][0] += 25.0
-    state = corrupted[1][0]  # the slow local BW recorder validates last
-    config = list(state["local_window_config"])
+    sim = be.compile(net)
+    _, snap, _ = sim.run(7, subnet_monitors=mons, initial_states=ics, return_snapshot=True)
+    runner = sim._last_runner
+    before_bytes = bytes(runner.snapshot().to_bytes())
+
+    req_net = _clocks_network()
+    req_mons = _atomic_monitors()
+    cand_snap = deepcopy(snap)
     if change == "period":
-        config[8] += 6
+        req_mons["slow"][0] = _monitor(period=4 * 10.0)
     elif change == "baseline":
-        config[20] += 1.0
+        req_mons["slow"][0] = _monitor(period=3 * 10.0, drive_baseline=BASELINE + 1.0)
     elif change == "scale":
-        config[21] = -config[21]
-    elif change == "params":
-        config[22][-1] += 0.01
+        req_mons["slow"][0] = _monitor(period=3 * 10.0, drive_scale=-SCALE)
     elif change == "voi":
-        config[9] = [1]
+        req_mons["slow"][0] = _monitor(period=3 * 10.0, variables_of_interest=np.array([1]))
     elif change == "source":
-        config[4] = "other"
+        req_net = _network(_subnet("fast"), _subnet("slow", cadence=CADENCE, voi_order=("V", "W")))
     elif change == "cadence":
-        config[7] += 1
+        req_net = _network(_subnet("fast"), _subnet("slow", cadence=CADENCE + 1))
     elif change == "clock":
-        config[5] *= 2
+        req_net = _network(_subnet("fast", master_dt=5.0), _subnet("slow", cadence=CADENCE, master_dt=5.0))
     elif change == "node-order":
-        config[14] = [0, 1, 2]
-    elif change == "historical":
-        state.pop("local_window_config")
-    elif change == "missing":
-        corrupted[1].pop()
-    elif change == "duplicate":
-        corrupted[1].append(deepcopy(state))
-    elif change == "phase":
-        state["local_window_phase"] = (state["local_window_phase"] + 1) % CADENCE
-    elif change == "m_step":
-        state["m_step"] += 1
-    elif change == "drive-count":
-        state["bw_drive_count"] = (state["bw_drive_count"] + 1) % 2
-    elif change == "endpoint-count":
-        state["accum_count"] += 1
-    elif change == "origin":
-        state["run_start"] = 1
-    elif change == "nonfinite":
-        state["bw_local_regions"][0, 0, 2] = np.nan
-    elif change == "extent":
-        state["bw_local_regions"] = state["bw_local_regions"][:2]
-    elif change == "rank":
-        state["bw_local_regions"] = state["bw_local_regions"][:, :, 0]
-    elif change == "missing-container":
-        del corrupted[1]
-    elif change == "bool-origin":
-        state["run_start"] = False  # bool is not an exact snapshot integer
-    elif change == "bool-width":
-        state["width"] = True
-    elif change == "accum-list":
-        state["accum"] = []  # not a float64 one-dimensional array
-    elif change == "accum-float32":
-        state["accum"] = np.zeros(0, dtype=np.float32)
-    elif change == "accum-rank":
-        state["accum"] = np.zeros((1, 0), dtype=np.float64)
-    if change != "historical":
-        state["local_window_config"] = tuple(config)
-    with pytest.raises((ValueError, RuntimeError), match="Recorder complete window"):
-        sim._sim.set_monitor_states(corrupted)
-    np.testing.assert_equal(sim._sim.get_monitor_states(), before)
-    assert sim._sim.t_abs() == 7
+        req_net = _network(_subnet("fast"), _subnet("slow", cadence=CADENCE, node_indices=(2, 0, 1)))
+    elif change == "missing-recorder":
+        req_mons["slow"] = []
+    elif change == "extra-recorder":
+        req_mons["slow"].append(_monitor(period=2 * 10.0))
+    elif change == "corrupt-ckpt":
+        raw = bytearray(cand_snap["ir_checkpoint"])
+        raw[-1] ^= 0xFF
+        cand_snap["ir_checkpoint"] = bytes(raw)
+    elif change == "truncated-ckpt":
+        cand_snap["ir_checkpoint"] = cand_snap["ir_checkpoint"][:-12]
+    elif change == "missing-ckpt":
+        del cand_snap["ir_checkpoint"]
+    elif change == "step-mismatch":
+        cand_snap["step"] = 6
+    elif change == "bool-step":
+        cand_snap["step"] = False
+
+    with pytest.raises((ValueError, RuntimeError)):
+        be.compile(req_net).resume(cand_snap, 4, subnet_monitors=req_mons)
+    assert bytes(runner.snapshot().to_bytes()) == before_bytes
+    assert runner.t_abs == 7
 
 
 @pytest.mark.parametrize("width", [4, 16])
 def test_local_bw_restore_rejects_late_lane_corruption_without_committing(cpp, width):
     be, bw = cpp.CppHybridBackend(), _monitor()
     sim = be.compile(_network(), width=width)
-    sim.run(7, subnet_monitors={"regions": [bw]}, initial_states=[_initial()])
-    before = sim._sim.get_monitor_states()
-    corrupted = deepcopy(before)
-    # A valid change on the first lane/region, an invalid domain state on the
-    # last lane/region of the same recorder.
-    corrupted[0][0]["bw_local_regions"][0, 0, 0] += 50.0
-    corrupted[0][0]["bw_local_regions"][-1, -1, 4] = -1.0  # volume must be positive
-    with pytest.raises(RuntimeError, match="Recorder complete window"):
-        sim._sim.set_monitor_states(corrupted)
-    np.testing.assert_equal(sim._sim.get_monitor_states(), before)
+    _, snap, _ = sim.run(7, subnet_monitors={"regions": [bw]}, initial_states=[_initial()],
+                         return_snapshot=True)
+    corrupted = deepcopy(snap)
+    # Corrupt only the final lane's checkpoint bytes.
+    corrupted["ir_checkpoints"][-1] = corrupted["ir_checkpoints"][-1][:-8]
+    with pytest.raises(ValueError, match="Corrupted snapshot ir_checkpoints"):
+        be.compile(_network(), width=width).resume(corrupted, 9, subnet_monitors={"regions": [bw]})
 
 
 def test_local_bw_restore_commits_a_reordered_valid_set(cpp):
     be = cpp.CppHybridBackend()
     sim = be.compile(_clocks_network())
     mons, ics = _atomic_monitors(), _two_subnet_ics()
-    sim.run(11, subnet_monitors=mons, initial_states=ics)
-    expected = sim._sim.get_monitor_states()
-    assert [len(per_subnet) for per_subnet in expected] == [2, 1]
-    sim._sim.set_monitor_states([list(reversed(expected[0])), list(expected[1])])
-    np.testing.assert_equal(sim._sim.get_monitor_states(), expected)
+    _, snap, head = sim.run(11, subnet_monitors=mons, initial_states=ics, return_snapshot=True)
+    # Exact matching monitor set restores and continues identically.
+    _, tail = be.compile(_clocks_network()).resume(snap, 13, subnet_monitors=mons)
+    _, whole = be.compile(_clocks_network()).run(24, subnet_monitors=mons, initial_states=ics)
+    for name in ("fast", "slow"):
+        for (ht, hx), (tt, tx), (wt, wx) in zip(head[name], tail[name], whole[name]):
+            np.testing.assert_array_equal(np.concatenate((ht, tt)), wt)
+            np.testing.assert_array_equal(np.concatenate((hx, tx)), wx)
+    # Reordering the local monitors changes plan_hash and is rejected strictly.
+    reordered = {"fast": list(reversed(mons["fast"])), "slow": list(mons["slow"])}
+    with pytest.raises(ValueError, match="Incompatible snapshot configuration"):
+        be.compile(_clocks_network()).resume(snap, 13, subnet_monitors=reordered)
 
 
 # --------------------------------------------------------------------------
@@ -681,33 +607,40 @@ def test_local_bw_rejects_missing_or_nonfinite_calibration(cpp, calibration):
 
 
 def test_local_bw_rejects_multimode_source_at_the_spec_seam(cpp):
-    """Unit seam: the local Recorder spec refuses a multimode analysis entry.
-
-    A public multimode model cannot stand in here: swapping one into a configured
-    subnetwork trips the existing dfun fingerprint guard during analysis, before
-    any monitor code runs. The C++ geometry guard is covered separately below.
-    """
+    """Public multimode subnetwork is rejected for local BalloonWindkessel Recorders."""
     be = cpp.CppHybridBackend()
-    compiled = be.compile(_network())
-    source = copy(compiled._analysis.subnets[0])
-    source.n_modes = 2
+    net = _network(_subnet(model=models.ReducedSetFitzHughNagumo()))
+    compiled = be.compile(net)
+    assert compiled._n_modes_list[0] > 1
     with pytest.raises(NotImplementedError, match="one source mode"):
-        compiled._recorder_window_spec(source, 0, _monitor())
+        compiled.run(1, subnet_monitors={"regions": [_monitor()]})
 
 
-def test_local_bw_native_geometry_rejects_multimode_subnet():
-    from tvb.simulator.backend.cpp_hybrid import _cpp_hybrid
-
-    sim = _cpp_hybrid.Sim(1)
-    sim.set_opts(0, DT, 1)
-    linear_mid = int(_cpp_hybrid.generic_model_table()["Linear"]["mid"])
-    sim.add_subnet(3, 1, 1, 1, linear_mid, 0, 2, k=1, dt=DT)  # n_modes = 2
-    sim.set_subnet_params(0, np.zeros((3, 1, 1), dtype=np.float32))
-    sim.set_voi_specs(0, [0, 0, 0, 1, 0, 0])
-    sim.set_subnet_state(0, np.zeros((1, 3, 2, 1), dtype=np.float32))
-    with pytest.raises(RuntimeError,
-                       match="Recorder complete window: invalid attachment geometry"):
-        sim.set_monitors(0, [_local_spec(2 * TICKS_PER_WINDOW)])
+def test_local_bw_native_geometry_rejects_multimode_subnet(cpp):
+    """IR monitor planner rejects invalid BW VOI count and non-divisor clock."""
+    ir = cpp._cpp_hybrid.ir
+    sn = ir.SubnetSpec(
+        name="regions",
+        model_name="Linear",
+        n_nodes=3,
+        n_modes=1,
+        dt=DT,
+        integrator=ir.IntegratorKind.Euler,
+        params=np.zeros(1, dtype=np.float32),
+        voi_specs=[ir.VoiTerm(ir.VoiOp.Select, 0, 0), ir.VoiTerm(ir.VoiOp.Select, 0, 0)],
+    )
+    cnet = ir.compile_network(ir.NetworkSpec(subnets=[sn]))
+    bad_voi = ir.MonitorSpec(
+        kind=ir.MonitorKind.BalloonWindkessel,
+        scope=ir.MonitorScope.Local,
+        subnet_idx=0,
+        period=PERIOD,
+        voi_indices=[0, 1],
+        bw_drive_baseline=BASELINE,
+        bw_drive_scale=SCALE,
+    )
+    with pytest.raises(ValueError, match="exactly 1 observed VOI"):
+        ir.plan_monitors(cnet, [bad_voi])
 
 
 def test_local_bw_rejects_disabled_native_collection(cpp):

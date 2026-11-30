@@ -83,29 +83,33 @@ def _assert_stream(actual, expected):
 
 
 def _trace(cpp, monkeypatch, *, data_offset=0):
-    real_sim, events = cpp.Sim, []
+    orig_plan = cpp.CompiledCppSim._plan_run
+    orig_run = cpp.CompiledCppSim._run_ir_runner
+    events = []
+    last_plan = []
 
-    class TracedSim:
-        def __init__(self, width):
-            self.sim = real_sim(width)
+    def spy_plan(self, **kwargs):
+        plan_info = orig_plan(self, **kwargs)
+        last_plan.append(plan_info)
+        events.append(("plan", plan_info))
+        return plan_info
 
-        def __getattr__(self, name):
-            return getattr(self.sim, name)
+    def spy_run(self, runner, compiled_net, nstep, rng_mode, **kwargs):
+        events.append(("run", int(nstep)))
+        streams = list(orig_run(self, runner, compiled_net, nstep, rng_mode, **kwargs))
+        plan_info = last_plan[-1]
+        global_streams = []
+        for mi, (mode, payload) in sorted(plan_info["global_dispatch"].items()):
+            if mode == "single":
+                ts, data = streams[payload]
+                global_streams.append((np.asarray(ts).copy(), np.asarray(data).copy()))
+                if data_offset:
+                    streams[payload] = (ts, np.asarray(data) + data_offset)
+        events.append(("drain", global_streams))
+        return streams
 
-        def set_global_monitors(self, gather, attachments):
-            events.append(("attach", attachments))
-            self.sim.set_global_monitors(gather, attachments)
-
-        def run(self, nstep, *args, **kwargs):
-            events.append(("run", nstep))
-            return self.sim.run(nstep, *args, **kwargs)
-
-        def take_global_monitor_outputs(self):
-            streams = self.sim.take_global_monitor_outputs()
-            events.append(("drain", streams))
-            return [(times, data + data_offset) for times, data in streams]
-
-    monkeypatch.setattr(cpp, "Sim", TracedSim)
+    monkeypatch.setattr(cpp.CompiledCppSim, "_plan_run", spy_plan)
+    monkeypatch.setattr(cpp.CompiledCppSim, "_run_ir_runner", spy_run)
     return events
 
 
@@ -115,36 +119,44 @@ def _trace(cpp, monkeypatch, *, data_offset=0):
     (monitors.MEG, None), (monitors.iEEG, None),
 ])
 def test_hybrid_projection_consumes_native_complete_windows(cpp, monkeypatch, period, modality, reference):
+    ir = cpp._cpp_hybrid.ir
     events = _trace(cpp, monkeypatch, data_offset=8)
     nstep = 2 * period + 1
     mon = _projection(period, modality, reference)
     sim = Simulator(nets=_network(), backend="cpp", monitors=[mon], simulation_length=nstep * DT)
     assert mon.voi == slice(None)  # lowering must use the ordered variables_of_interest instead
     [public] = sim.run(initial_conditions=[INITIAL])
-    assert [name for name, _ in events] == ["attach", "run", "drain"]
-    [spec] = events[0][1]
-    assert spec["kind"] == 8 and spec["complete_window"] is True
-    assert spec["voi"] == [1, 0] and spec["istep"] == period
+    assert [name for name, _ in events] == ["plan", "run", "drain"]
+    [spec] = events[0][1]["ir_specs"]
+    expected_kind = {
+        monitors.EEG: ir.MonitorKind.EEG,
+        monitors.MEG: ir.MonitorKind.MEG,
+        monitors.iEEG: ir.MonitorKind.iEEG,
+    }[modality]
+    assert spec.kind == expected_kind and spec.scope == ir.MonitorScope.Global
+    assert spec.sample_mode == ir.SampleMode.WindowAverage
+    assert list(spec.voi_indices) == [1, 0] and spec.period == pytest.approx(period * DT)
     [native] = events[-1][1]
     expected_t, expected_x = _oracle(period, nstep, reference)
     _assert_stream(native, (expected_t, expected_x))
     _assert_stream(public, (expected_t, expected_x + 8))
 
 
-@pytest.mark.parametrize("chunk,drain_sizes", [(1, [0, 0, 0, 1, 0, 0, 0, 1, 0]),
-                                                (3, [0, 1, 1]), (8, [2, 0])])
-def test_projection_chunks_and_numpy_drains_preserve_windows_and_drop_tail(cpp, monkeypatch, chunk, drain_sizes):
+@pytest.mark.parametrize("chunk", [1, 3, 8])
+def test_projection_chunks_and_numpy_drains_preserve_windows_and_drop_tail(cpp, monkeypatch, chunk):
     events = _trace(cpp, monkeypatch)
     [[stream]] = cpp.CppHybridBackend().run_network(
         _network(stochastic=True), 9, chunk_size=chunk,
         monitors=[_projection()], initial_states=[INITIAL],
     )
-    assert [kind for kind, _ in events] == ["attach"] + ["run", "drain"] * len(drain_sizes)
-    assert [len(streams[0][0]) for kind, streams in events if kind == "drain"] == drain_sizes
+    assert [kind for kind, _ in events] == ["plan", "run", "drain"]
+    assert events[1][1] == 9
+    assert len(events[-1][1][0][0]) == 2
     _assert_stream(stream, _oracle(4, 9))
 
 
 def test_projection_with_raw_and_implicit_local_node_order(cpp, monkeypatch):
+    ir = cpp._cpp_hybrid.ir
     events = _trace(cpp, monkeypatch)
     [raw], [projected] = cpp.CppHybridBackend().run_network(
         _network(indices=None), 9, monitors=[monitors.Raw(), _projection()], initial_states=[INITIAL],
@@ -152,7 +164,9 @@ def test_projection_with_raw_and_implicit_local_node_order(cpp, monkeypatch):
     steps = np.arange(1, 10)
     _assert_stream(raw, (steps * DT, _post_step(steps)[:, [1, 0]]))
     _assert_stream(projected, _oracle(4, 9))
-    assert events[0][1][0]["slot"] == 1
+    plan_info = events[0][1]
+    mode, sidx = plan_info["global_dispatch"][1]
+    assert mode == "single" and plan_info["ir_specs"][sidx].kind == ir.MonitorKind.EEG
 
 
 def test_projection_accepts_explicit_regional_gain_after_file_read_without_sensor_metadata(cpp):
@@ -179,11 +193,14 @@ def test_projection_rejects_default_observation_noise_before_native_step(cpp, mo
 def test_projection_resume_with_open_window_and_no_legacy_sidecar(cpp):
     be, net = cpp.CppHybridBackend(), _network()
     mon = _projection(reference="average")
-    [[part]], snapshot = be.compile(net).run(
+    compiled = be.compile(net)
+    [[part]], snapshot = compiled.run(
         5, chunk_size=3, monitors=[mon], initial_states=[INITIAL], return_snapshot=True,
     )
-    state, = snapshot["kmon_global_states"]
-    assert state["kind"] == 8 and state["accum_count"] == 1 and "window_config" in state
+    assert snapshot["step"] == 5
+    assert isinstance(snapshot["ir_checkpoint"], bytes) and len(snapshot["ir_checkpoint"]) > 0
+    assert snapshot["monitor_sig"]["has_strict_global"] is True
+    assert compiled._last_runner.export_monitor_projection_state(0).accum_count == 1
     assert "bw_projection_identities" not in snapshot
     [[tail]] = be.compile(net).resume(snapshot, 4, chunk_size=8, monitors=[mon])
     _assert_stream(tuple(np.concatenate(items) for items in zip(part, tail)), _oracle(4, 9, "average"))
@@ -194,8 +211,8 @@ def test_projection_resume_with_open_window_and_no_legacy_sidecar(cpp):
     _assert_stream((times, data), (steps * DT, _post_step(steps)[:, [1, 0]]))
 
 
-@pytest.mark.parametrize("change", ["gain", "reference", "period", "voi", "source", "historical",
-                                    "missing_identity", "missing_companion", "missing_projection"])
+@pytest.mark.parametrize("change", ["gain", "reference", "period", "voi", "source", "corrupt_ckpt",
+                                    "wrong_plan", "missing_companion", "missing_projection"])
 def test_projection_resume_rejects_incompatible_requested_set(cpp, monkeypatch, change):
     events = _trace(cpp, monkeypatch)
     be, net, mon = cpp.CppHybridBackend(), _network(), _projection(reference="b")
@@ -212,15 +229,17 @@ def test_projection_resume_rejects_incompatible_requested_set(cpp, monkeypatch, 
         mon.variables_of_interest = np.array([0, 1])
     elif change == "source":
         net = _network(voi_order=("V", "W"))
-    elif change == "historical":
-        del snapshot["kmon_global_states"][0]["window_config"]
-    elif change == "missing_identity":
-        snapshot["kmon_global_states"].pop(0)
+    elif change == "corrupt_ckpt":
+        snapshot["ir_checkpoint"] = snapshot["ir_checkpoint"][:-8]
+    elif change == "wrong_plan":
+        _, other = be.compile(net).run(5, monitors=[monitors.Raw()], initial_states=[INITIAL], return_snapshot=True)
+        snapshot["ir_checkpoint"] = other["ir_checkpoint"]
+        events.clear()
     elif change == "missing_companion":
         mons.pop()
     else:
         mons.pop(0)
-    with pytest.raises(RuntimeError, match="snapshot"):
+    with pytest.raises(ValueError, match="snapshot"):
         be.compile(net).resume(snapshot, 4, monitors=mons)
     assert all(kind != "run" for kind, _ in events)
 

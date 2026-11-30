@@ -180,6 +180,7 @@ class TestCppCouplingPipeline:
         and HyperbolicTangent intra-coupling.  ``ctavg`` must match the
         per-edge-pre reference.
         """
+        pytest.importorskip("tvb.simulator.backend.cpp_hybrid._cpp_hybrid")
         cpp_hybrid = pytest.importorskip("tvb.simulator.backend.cpp_hybrid")
         from tvb.simulator.models.infinite_theta import MontbrioPazoRoxin
         from tvb.simulator.integrators import HeunDeterministic

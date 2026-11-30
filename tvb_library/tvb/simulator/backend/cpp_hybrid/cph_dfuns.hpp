@@ -1,9 +1,8 @@
 #pragma once
-// Hand-written SIMD model dfuns, generic dfun dispatch, state clamping, and
-// subnetwork container (`cph::subnet<W>`) for tvb cpp_hybrid.
+// Hand-written SIMD model dfuns, generic dfun dispatch, and state clamping
+// for tvb cpp_hybrid.
 //
-// Pure C++17 header (no nanobind headers). Compiled into the single _core.cpp
-// LTO translation unit.
+// Pure C++17 header (no nanobind headers).
 
 #include <algorithm>
 #include <cmath>
@@ -150,144 +149,6 @@ CPH_NOINLINE static void clamp_dispatch(int model_id, float *x, int node, int n_
       }
     }
 }
-
-// ---- subnetwork ------------------------------------------------------------
-// voispec, KMonKind, KMonState, and kmon<W> live in cph_monitors.hpp.
-
-template <int W> struct subnet {
-  int n_node = 0, n_svar = 2, n_parm = 0, n_cvar = 1, n_modes = 1;
-  int model_id = MOD_MPR;
-  cph_generic_fn_t generic_fn = nullptr;  // owning runtime library, if bound
-  int integ_id = -1;  // -1 = inherit simw::integ_id; 0 = euler, 1 = heun
-  uint32_t K = 1;     // steps per master tick: dt == K * dt0 (multi-dt)
-  float dt = 0.001f;  // this subnet's own integration step (float32 of dt_j)
-  std::vector<float> x, dx, xi, dxi;  // (n_svar, n_node, n_modes, W)
-  std::vector<float> c;               // (n_cvar, n_node, n_modes, W)
-  std::vector<float> p;               // (n_node, n_parm, W)
-  std::vector<float> buf;             // (n_svar, n_node, n_modes, H, W)
-  std::vector<float> sv_lo, sv_hi;    // optional (n_svar,) state bounds
-  std::vector<int> clamp_idx;         // optional clamped svar indices
-  std::vector<float> clamp_val;       // (n_clamps, n_node, n_modes)
-  uint32_t H = 0;
-
-  void alloc(int n_node_, int n_svar_, int n_parm_, int n_cvar_, int model_id_,
-             uint32_t H_, int n_modes_) {
-    n_node = n_node_; n_svar = n_svar_; n_parm = n_parm_; n_cvar = n_cvar_;
-    model_id = model_id_; H = H_; n_modes = n_modes_;
-    x.assign((size_t)n_svar * n_node * n_modes * W, 0.f);
-    dx.assign((size_t)n_svar * n_node * n_modes * W, 0.f);
-    xi.assign((size_t)n_svar * n_node * n_modes * W, 0.f);
-    dxi.assign((size_t)n_svar * n_node * n_modes * W, 0.f);
-    const int c_slots = (model_id == MOD_MPR && n_cvar < 2) ? 2 : n_cvar;
-    c.assign((size_t)c_slots * n_node * n_modes * W, 0.f);
-    p.assign((size_t)n_node * n_parm * W, 0.f);
-    buf.assign((size_t)n_svar * n_node * n_modes * H * W, 0.f);
-    sv_lo.clear();
-    sv_hi.clear();
-    clamp_idx.clear();
-    clamp_val.clear();
-  }
-
-  void apply_constraints(float *target) {
-    clamp_dispatch<W>(model_id, target, 0, n_node, n_modes);
-    if (sv_lo.size() == (size_t)n_svar && sv_hi.size() == (size_t)n_svar) {
-      const size_t stride = (size_t)n_node * n_modes * W;
-      for (int sv = 0; sv < n_svar; sv++) {
-        const float lo = sv_lo[sv];
-        const float hi = sv_hi[sv];
-        const bool has_lo = std::isfinite(lo);
-        const bool has_hi = std::isfinite(hi);
-        if (!has_lo && !has_hi) continue;
-        float *base = target + (size_t)sv * stride;
-        for (size_t idx = 0; idx < stride; idx++) {
-          float v = base[idx];
-          if (has_lo && v < lo) v = lo;
-          if (has_hi && v > hi) v = hi;
-          base[idx] = v;
-        }
-      }
-    }
-    if (!clamp_idx.empty()) {
-      for (size_t cpos = 0; cpos < clamp_idx.size(); cpos++) {
-        const int sv = clamp_idx[cpos];
-        for (int j = 0; j < n_node; j++) {
-          for (int m = 0; m < n_modes; m++) {
-            const float cv = clamp_val[
-                (cpos * (size_t)n_node + (size_t)j) * (size_t)n_modes +
-                (size_t)m];
-            float *dst = target +
-                (((size_t)sv * (size_t)n_node + (size_t)j) * (size_t)n_modes +
-                 (size_t)m) * W;
-            for (int i = 0; i < W; i++) dst[i] = cv;
-          }
-        }
-      }
-    }
-  }
-
-  void push_state(int t) {
-    // copy per-(svar,node,mode) rows into history slot t
-    const size_t rows = (size_t)n_svar * n_node * n_modes;
-    for (size_t row = 0; row < rows; row++) {
-      const size_t svar = row / ((size_t)n_node * n_modes);
-      const size_t rem = row % ((size_t)n_node * n_modes);
-      const float *srcv = x.data() + row * W;
-      float *dst = buf.data() +
-          ((svar * (size_t)n_node * n_modes + rem) * H +
-           ((uint32_t)t & (H - 1))) * W;
-#pragma omp simd
-      for (int i = 0; i < W; i++) dst[i] = srcv[i];
-    }
-  }
-
-  void step_euler(float dt, const float *noise) {
-    for (int j = 0; j < n_node; j++)
-      for (int m = 0; m < n_modes; m++)
-        dfun_dispatch<W>(model_id, dx.data(), x.data(), j, m, n_node, n_modes,
-                         c.data(), p.data(), n_parm, n_cvar, generic_fn);
-    const size_t n = x.size();
-    if (noise) {
-      // noise layout (n_svar, n_node, n_modes, W) for this step
-#pragma omp simd
-      for (size_t k = 0; k < n; k++)
-        x[k] += dt * dx[k] + noise[k];
-    } else {
-#pragma omp simd
-      for (size_t k = 0; k < n; k++) x[k] += dt * dx[k];
-    }
-    apply_constraints(x.data());
-  }
-
-  void step_heun(float dt, const float *noise) {
-    for (int j = 0; j < n_node; j++)
-      for (int m = 0; m < n_modes; m++)
-        dfun_dispatch<W>(model_id, dx.data(), x.data(), j, m, n_node, n_modes,
-                         c.data(), p.data(), n_parm, n_cvar, generic_fn);
-    const size_t n = x.size();
-    if (noise) {
-#pragma omp simd
-      for (size_t k = 0; k < n; k++) xi[k] = x[k] + dt * dx[k] + noise[k];
-    } else {
-#pragma omp simd
-      for (size_t k = 0; k < n; k++) xi[k] = x[k] + dt * dx[k];
-    }
-    apply_constraints(xi.data());
-    // coupling stays fixed across stages (OncePerStep schedule)
-    for (int j = 0; j < n_node; j++)
-      for (int m = 0; m < n_modes; m++)
-        dfun_dispatch<W>(model_id, dxi.data(), xi.data(), j, m, n_node, n_modes,
-                         c.data(), p.data(), n_parm, n_cvar, generic_fn);
-    if (noise) {
-#pragma omp simd
-      for (size_t k = 0; k < n; k++)
-        x[k] += dt * 0.5f * (dx[k] + dxi[k]) + noise[k];
-    } else {
-#pragma omp simd
-      for (size_t k = 0; k < n; k++) x[k] += dt * 0.5f * (dx[k] + dxi[k]);
-    }
-    apply_constraints(x.data());
-  }
-};
 
 }  // namespace cph
 

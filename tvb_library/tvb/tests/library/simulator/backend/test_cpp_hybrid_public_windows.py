@@ -66,28 +66,31 @@ def _assert_values(data, expected):
 
 
 def _trace_native_sim(backend, monkeypatch, *, add_to_values=0):
-    real_sim = backend.Sim
-    runs, drains = [], []
+    orig_plan = backend.CompiledCppSim._plan_run
+    orig_run = backend.CompiledCppSim._run_ir_runner
+    runs, drains, plans = [], [], []
 
-    class TracedSim:
-        def __init__(self, width):
-            self.sim = real_sim(width)
+    def spy_plan(self, **kwargs):
+        plan_info = orig_plan(self, **kwargs)
+        plans.append(plan_info)
+        return plan_info
 
-        def __getattr__(self, attr):
-            return getattr(self.sim, attr)
+    def spy_run(self, runner, compiled_net, nstep, rng_mode, **kwargs):
+        runs.append(int(nstep))
+        streams = list(orig_run(self, runner, compiled_net, nstep, rng_mode, **kwargs))
+        plan_info = plans[-1]
+        global_streams = []
+        for mi, (mode, payload) in sorted(plan_info["global_dispatch"].items()):
+            if mode == "single":
+                ts, data = streams[payload]
+                global_streams.append((np.asarray(ts).copy(), np.asarray(data).copy()))
+                if add_to_values:
+                    streams[payload] = (ts, np.asarray(data) + add_to_values)
+        drains.append(global_streams)
+        return streams
 
-        def run(self, *args, **kwargs):
-            runs.append(args[0])
-            return self.sim.run(*args, **kwargs)
-
-        def take_global_monitor_outputs(self):
-            outputs = self.sim.take_global_monitor_outputs()
-            drains.append(outputs)
-            if add_to_values:
-                return [(ts, data + add_to_values) for ts, data in outputs]
-            return outputs
-
-    monkeypatch.setattr(backend, "Sim", TracedSim)
+    monkeypatch.setattr(backend.CompiledCppSim, "_plan_run", spy_plan)
+    monkeypatch.setattr(backend.CompiledCppSim, "_run_ir_runner", spy_run)
     return runs, drains
 
 
@@ -207,7 +210,9 @@ def test_compiled_resume_restores_open_window_at_snapshot_clock(backend):
         5, chunk_size=3, monitors=mons, initial_states=[INITIAL], return_snapshot=True,
     )
     assert snapshot["step"] == 5
-    assert [state["kind"] for state in snapshot["kmon_global_states"] if "window_config" in state] == [4, 6, 7]
+    assert isinstance(snapshot["ir_checkpoint"], bytes) and len(snapshot["ir_checkpoint"]) > 0
+    assert snapshot["monitor_sig"]["has_strict_global"] is True
+    assert snapshot["plan_hash"] == snapshot["monitor_sig"]["plan_hash"]
     after = be.compile(net).resume(snapshot, 6, chunk_size=2, monitors=mons)
     for kind, [(first_t, first_x)], [(last_t, last_x)] in zip(KINDS, before, after):
         np.testing.assert_array_equal(first_t, [2 * DT])
@@ -223,28 +228,29 @@ def test_compiled_resume_continues_neural_state_without_global_monitors(backend,
         5, monitors=[_monitor("TemporalAverage")], initial_states=[INITIAL],
         return_snapshot=True,
     )
-    assert snapshot["step"] == 5 and "window_config" in snapshot["kmon_global_states"][0]
+    assert snapshot["step"] == 5 and snapshot["monitor_sig"]["has_strict_global"] is True
     _, continued = be.compile(net).resume(snapshot, 3, return_snapshot=True, **monitor_kwargs)
     assert continued["step"] == 8
     _assert_values(continued["states"][0], _trajectory(8)[-1])
-    assert not continued["kmon_global_states"]
+    assert continued["monitor_sig"]["has_strict_global"] is False
 
 
-@pytest.mark.parametrize("missing", ["key", "record", "config"])
+@pytest.mark.parametrize("missing", ["key", "corrupt", "wrong_plan"])
 def test_compiled_resume_requires_staged_monitor_snapshot(backend, missing):
     compiled = backend.CppHybridBackend().compile(_network())
     mons = [_monitor("TemporalAverage")]
     _, snapshot = compiled.run(3, monitors=mons, return_snapshot=True)
     if missing == "key":
-        del snapshot["kmon_global_states"]
-        error, match = ValueError, "require global monitor snapshot state"
+        del snapshot["ir_checkpoint"]
+        match = "missing 'ir_checkpoint'"
+    elif missing == "corrupt":
+        snapshot["ir_checkpoint"] = snapshot["ir_checkpoint"][:-8]
+        match = "Corrupted snapshot ir_checkpoint"
     else:
-        if missing == "record":
-            snapshot["kmon_global_states"].clear()
-        else:
-            del snapshot["kmon_global_states"][0]["window_config"]
-        error, match = RuntimeError, "missing compatible snapshot monitor"
-    with pytest.raises(error, match=match):
+        _, other_snap = compiled.run(3, monitors=[monitors.Raw()], return_snapshot=True)
+        snapshot["ir_checkpoint"] = other_snap["ir_checkpoint"]
+        match = "do not match snapshot monitor plan"
+    with pytest.raises(ValueError, match=match):
         compiled.resume(snapshot, 1, monitors=mons)
 
 
@@ -254,7 +260,7 @@ def test_compiled_resume_rejects_changed_weights_and_allows_next_fresh_run(backe
     _, snapshot = compiled.run(3, monitors=[mon], return_snapshot=True)
     changed = _monitor("SpatialAverage")
     changed.spatial_mean[0, [0, 2]] = [0.25, 0.75]  # Same shape and sparsity.
-    with pytest.raises(RuntimeError, match="incompatible snapshot configuration"):
+    with pytest.raises(ValueError, match="Incompatible snapshot configuration"):
         compiled.resume(snapshot, 1, monitors=[changed])
     [[(times, data)]] = compiled.run(5, monitors=[mon], initial_states=[INITIAL])
     np.testing.assert_array_equal(times, [2 * DT])
@@ -268,12 +274,12 @@ def test_numpy_stochastic_run_collects_global_stream_after_every_native_call(bac
         _network(stochastic=True), nstep, chunk_size=3, initial_states=[INITIAL],
         monitors=[_monitor(kind) for kind in KINDS], rng_mode="numpy",
     )
-    assert runs == [3, 3, 3, 3, 2] and len(drains) == len(runs)
+    assert runs == [nstep] and len(drains) == 1
     draws = np.random.RandomState(NOISE_SEED).randn(nstep, *INITIAL.shape)
     states = _trajectory(nstep) + np.cumsum(draws * np.sqrt(2 * DT * NSIG)[None, :, None, None], axis=0)
-    for kind, [(times, data)], calls in zip(KINDS, outputs, zip(*drains)):
-        assert [len(call[0]) for call in calls] == [0, 1, 1, 1, 0]
+    for kind, [(times, data)], native in zip(KINDS, outputs, drains[0]):
+        assert len(native[0]) == 3
         np.testing.assert_array_equal(times, [2 * DT, 6 * DT, 10 * DT])
         _assert_values(data, _oracle(kind, states, 4))
-        np.testing.assert_array_equal(times, np.concatenate([call[0] for call in calls]))
-        np.testing.assert_array_equal(data, np.concatenate([call[1] for call in calls]))
+        np.testing.assert_array_equal(times, native[0])
+        np.testing.assert_array_equal(data, native[1])

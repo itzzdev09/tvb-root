@@ -11,11 +11,60 @@ accumulated over monitor periods.
 import numpy as np
 import pytest
 
-from tvb.simulator.backend.cpp_hybrid import Sim
+_cpp_hybrid = pytest.importorskip("tvb.simulator.backend.cpp_hybrid._cpp_hybrid")
+ir = _cpp_hybrid.ir
 
 DT = 0.01
 PI = np.float32(np.pi)
-MPR_PARM = 6  # tau I Delta J eta cr
+MPR_PARM_ORDER = ("tau", "I", "Delta", "J", "eta", "cr")
+
+
+def _pack_mpr_params(params):
+    """Pack [tau, I, Delta, J, eta, cr] into the IR model registry's parameter order."""
+    vals = dict(zip(MPR_PARM_ORDER, [float(v) for v in params]))
+    vals.setdefault("cv", 0.0)
+    vals.setdefault("Gamma", 0.0)
+    mi = ir.find_model_by_name("MontbrioPazoRoxin")
+    assert mi is not None, "MontbrioPazoRoxin must be registered in IR ModelRegistry"
+    return np.array([vals[name] for name in mi.parm_names], dtype=np.float32)
+
+
+def _mpr_subnet_spec(name, n_node, horizon, params, dt=DT, integ="heun", voi=(0,)):
+    return ir.SubnetSpec(
+        name=name,
+        model_name="MontbrioPazoRoxin",
+        n_nodes=n_node,
+        n_modes=1,
+        dt=dt,
+        integrator=(
+            ir.IntegratorKind.Heun if integ == "heun" else ir.IntegratorKind.Euler
+        ),
+        params=_pack_mpr_params(params),
+        sv_lo=[0.0, -np.inf],
+        sv_hi=[np.inf, np.inf],
+        voi_specs=[ir.VoiTerm(ir.VoiOp.Select, int(v), 0) for v in voi],
+        min_horizon=int(horizon),
+    )
+
+
+def _linear_proj_spec(name, src_sn, tgt_sn, w, idx, ptr, del_, cfun_a):
+    return ir.ProjectionSpec(
+        name=name,
+        src_subnet=src_sn,
+        tgt_subnet=tgt_sn,
+        weights=np.asarray(w, dtype=np.float32),
+        indices=np.asarray(idx, dtype=np.int32),
+        indptr=np.asarray(ptr, dtype=np.int32),
+        idelays=np.asarray(del_, dtype=np.int32),
+        channels=[
+            ir.ChannelSpec(
+                src_cvars=[0], tgt_cvar=0, target_scale=1.0, tgt_state_cvar=0
+            )
+        ],
+        coupling_kind=ir.CouplingKind.Linear,
+        coupling_params=np.array([float(cfun_a), 0.0], dtype=np.float32),
+        scale=1.0,
+    )
 
 
 def _make_csr(n_node, density=0.5, delay_max=5, seed=42):
@@ -97,21 +146,46 @@ def _numpy_ref_mpr(w, idx, ptr, del_, horizon, n_node, nstep, tavg_period, dt,
 
 def _run_cpp(w, idx, ptr, del_, horizon, n_node, nstep, tavg_period, dt,
              params, cfun_a, width, integ="heun"):
-    sim = Sim(width)
-    sim.add_subnet(n_node, 2, MPR_PARM, 1, 0, horizon, 1, dt=DT)  # MPR
-    sim.add_projection(0, 0, w, idx, ptr, del_, 0, np.array([0],np.int32), 0, 2, 1.0)  # linear cfun
-    sim.set_cfun_params(0, np.broadcast_to(
-        np.array([[cfun_a], [0.0]], np.float32), (2, width)).copy())
-    sim.set_voi(0, [0])
-    sim.set_opts(1 if integ == "heun" else 0, dt, tavg_period)
-    sim.set_subnet_params(0, np.broadcast_to(
-        np.array(params, np.float32)[None, :, None], (n_node, MPR_PARM, width)
-    ).copy())
-    x0 = np.zeros((2, n_node, 1, width), np.float32)
-    x0[0, :, 0, :] = 0.1
-    sim.set_subnet_state(0, x0)
-    out = sim.run(nstep, 0, None, None)
-    return np.asarray(out[0])  # tavg of subnet 0 (outs = [t0, c0, t1, c1, ...])
+    sn = _mpr_subnet_spec("sn0", n_node, horizon, params, dt=dt, integ=integ, voi=(0,))
+    proj = _linear_proj_spec("p0", 0, 0, w, idx, ptr, del_, cfun_a)
+    cnet = ir.compile_network(
+        ir.NetworkSpec(
+            subnets=[sn],
+            projections=[proj],
+            coupling_schedule=ir.CouplingStageMode.OncePerStep,
+            profile=ir.ScientificProfile.HybridLegacy,
+        )
+    )
+    mspec = ir.MonitorSpec(
+        kind=ir.MonitorKind.TemporalAverage,
+        scope=ir.MonitorScope.Local,
+        subnet_idx=0,
+        period=tavg_period * dt,
+        sample_mode=ir.SampleMode.WindowAverage,
+        mode_reduction=ir.ModeReduction.Sum,
+        flush_partial_tail=True,
+    )
+    mplan = ir.plan_monitors(cnet, [mspec])
+    x0 = np.zeros((2, n_node, 1), np.float32)
+    x0[0, :, 0] = 0.1
+    if width == 1:
+        runner = ir.IrRunner(cnet, mplan)
+        runner.set_initial_state(0, x0)
+        outs = runner.run(nstep)
+        return np.asarray(outs[0][1])  # (nsamp, 1, n_node, 1)
+    cfg = ir.SweepConfig(
+        n_sweep=width,
+        width=width,
+        n_threads=1,
+        n_steps=nstep,
+        retain_traces=True,
+        initial_states=[x0],
+    )
+    sr = ir.SweepRunner(cnet, mplan, cfg)
+    res = sr.run()
+    # (width, nsamp, 1, n_node, 1) -> (nsamp, 1, n_node, width)
+    arr = np.asarray(res.monitor_outputs[0][1])
+    return np.ascontiguousarray(np.moveaxis(arr[..., 0], 0, -1))
 
 
 @pytest.mark.parametrize("width", [1, 8])
@@ -193,45 +267,78 @@ def test_two_subnets_inter_projection():
     refB = (np.array(tavgB[:n_chunks], np.float32)
             / counts[:, None].astype(np.float32))[:, None, :, None]
 
-    # --- C++
-    sim = Sim(8)
-    sim.add_subnet(nA, 2, MPR_PARM, 1, 0, horizon, 1, dt=DT)
-    sim.add_subnet(nB, 2, MPR_PARM, 1, 0, horizon, 1, dt=DT)
-    sim.add_projection(0, 1, w, idx, ptr, del_, 0, np.array([0],np.int32), 0, 2, 1.0)
-    sim.set_cfun_params(0, np.broadcast_to(
-        np.array([[0.8], [0.0]], np.float32), (2, 8)).copy())
-    sim.set_voi(0, [0])
-    sim.set_voi(1, [0])
-    sim.set_opts(1, DT, period)
-    for si, (n, init) in enumerate(((nA, 0.1), (nB, 0.2))):
-        sim.set_subnet_params(si, np.broadcast_to(
-            np.array(params, np.float32)[None, :, None],
-            (n, MPR_PARM, 8)).copy())
-        x0 = np.zeros((2, n, 1, 8), np.float32)
-        x0[0, :, 0, :] = init
-        sim.set_subnet_state(si, x0)
-    outs = sim.run(nstep, 0, None, None)
-    gotA, gotB = np.asarray(outs[0]), np.asarray(outs[2])
+    # --- C++ v2 IR (width=8 via SweepRunner)
+    snA = _mpr_subnet_spec("snA", nA, horizon, params, dt=DT, integ="heun", voi=(0,))
+    snB = _mpr_subnet_spec("snB", nB, horizon, params, dt=DT, integ="heun", voi=(0,))
+    proj = _linear_proj_spec("A_to_B", 0, 1, w, idx, ptr, del_, 0.8)
+    cnet = ir.compile_network(
+        ir.NetworkSpec(
+            subnets=[snA, snB],
+            projections=[proj],
+            coupling_schedule=ir.CouplingStageMode.OncePerStep,
+            profile=ir.ScientificProfile.HybridLegacy,
+        )
+    )
+    mplan = ir.plan_monitors(
+        cnet,
+        [
+            ir.MonitorSpec(
+                kind=ir.MonitorKind.TemporalAverage,
+                scope=ir.MonitorScope.Local,
+                subnet_idx=si,
+                period=period * DT,
+                sample_mode=ir.SampleMode.WindowAverage,
+                mode_reduction=ir.ModeReduction.Sum,
+                flush_partial_tail=True,
+            )
+            for si in (0, 1)
+        ],
+    )
+    ics = []
+    for n, init in ((nA, 0.1), (nB, 0.2)):
+        x0 = np.zeros((2, n, 1), np.float32)
+        x0[0, :, 0] = init
+        ics.append(x0)
+    cfg = ir.SweepConfig(
+        n_sweep=8,
+        width=8,
+        n_threads=1,
+        n_steps=nstep,
+        retain_traces=True,
+        initial_states=ics,
+    )
+    res = ir.SweepRunner(cnet, mplan, cfg).run()
+    gotA = np.ascontiguousarray(np.moveaxis(np.asarray(res.monitor_outputs[0][1])[..., 0], 0, -1))
+    gotB = np.ascontiguousarray(np.moveaxis(np.asarray(res.monitor_outputs[1][1])[..., 0], 0, -1))
     np.testing.assert_allclose(gotA, np.broadcast_to(refA, gotA.shape),
                                rtol=1e-3, atol=1e-4)
     np.testing.assert_allclose(gotB, np.broadcast_to(refB, gotB.shape),
                                rtol=1e-3, atol=1e-4)
 
 
-@pytest.mark.parametrize("width", [1, 8])
-def test_uncovered_generic_id_raises(width):
-    """Raw Sim API hard-fails on generic ids neither table covers.
+def test_uncovered_generic_id_raises():
+    """IR compiler hard-fails on unknown model_id or model_name."""
+    bad_id_sn = ir.SubnetSpec(
+        name="bad_id",
+        model_id=999,
+        n_nodes=2,
+        n_modes=1,
+        dt=DT,
+        integrator=ir.IntegratorKind.Heun,
+    )
+    with pytest.raises((ValueError, RuntimeError), match="999"):
+        ir.compile_network(ir.NetworkSpec(subnets=[bad_id_sn]))
 
-    model_id=999 is above the hand-written range, not in the built-in table
-    compiled into the extension, and not in the injected runtime library: the
-    old dispatch returned without writing dx and the subnet silently never
-    evolved.  Now the run raises, naming the id.
-    """
-    sim = Sim(width)
-    sim.add_subnet(2, 2, MPR_PARM, 1, 999, 3, 1)
-    sim.set_opts(1, DT, 1)
-    with pytest.raises(RuntimeError, match="999"):
-        sim.run(3, 0, None, None)
+    bad_name_sn = ir.SubnetSpec(
+        name="bad_name",
+        model_name="NonExistentModel999",
+        n_nodes=2,
+        n_modes=1,
+        dt=DT,
+        integrator=ir.IntegratorKind.Heun,
+    )
+    with pytest.raises((ValueError, RuntimeError), match="NonExistentModel999"):
+        ir.compile_network(ir.NetworkSpec(subnets=[bad_name_sn]))
 
 
 def test_state_persists_across_runs():
@@ -241,80 +348,112 @@ def test_state_persists_across_runs():
     params = [1.0, 0.0, 1.0, 15.0, -5.0, 1.0]
 
     def make():
-        sim = Sim(1)
-        sim.add_subnet(n_node, 2, MPR_PARM, 1, 0, horizon, 1, dt=DT)
-        sim.add_projection(0, 0, w, idx, ptr, del_, 0, np.array([0],np.int32), 0, 2, 1.0)
-        sim.set_cfun_params(0, np.broadcast_to(
-            np.array([[1.0], [0.0]], np.float32), (2, 1)).copy())
-        sim.set_voi(0, [0])
-        sim.set_opts(1, DT, 1)
-        sim.set_subnet_params(0, np.broadcast_to(
-            np.array(params, np.float32)[None, :, None],
-            (n_node, MPR_PARM, 1)).copy())
-        x0 = np.zeros((2, n_node, 1, 1), np.float32)
-        x0[0, :, 0, :] = 0.1
-        sim.set_subnet_state(0, x0)
-        return sim
+        sn = _mpr_subnet_spec("sn0", n_node, horizon, params, dt=DT, integ="heun", voi=(0,))
+        proj = _linear_proj_spec("p0", 0, 0, w, idx, ptr, del_, 1.0)
+        cnet = ir.compile_network(
+            ir.NetworkSpec(
+                subnets=[sn],
+                projections=[proj],
+                coupling_schedule=ir.CouplingStageMode.OncePerStep,
+                profile=ir.ScientificProfile.HybridLegacy,
+            )
+        )
+        mplan = ir.plan_monitors(
+            cnet,
+            [
+                ir.MonitorSpec(
+                    kind=ir.MonitorKind.TemporalAverage,
+                    scope=ir.MonitorScope.Local,
+                    subnet_idx=0,
+                    period=DT,
+                    sample_mode=ir.SampleMode.WindowAverage,
+                    mode_reduction=ir.ModeReduction.Sum,
+                    flush_partial_tail=True,
+                )
+            ],
+        )
+        runner = ir.IrRunner(cnet, mplan)
+        x0 = np.zeros((2, n_node, 1), np.float32)
+        x0[0, :, 0] = 0.1
+        runner.set_initial_state(0, x0)
+        return runner
 
-    whole = np.asarray(make().run(60, 0, None, None)[0])
+    whole = np.asarray(make().run(60)[0][1])
     s = make()
     part = np.concatenate([
-        np.asarray(s.run(20, 0, None, None)[0]),
-        np.asarray(s.run(40, 0, None, None)[0])], axis=0)
+        np.asarray(s.run(20)[0][1]),
+        np.asarray(s.run(40)[0][1])], axis=0)
     np.testing.assert_allclose(part, whole, rtol=1e-3, atol=1e-4)
 
 
 def test_negative_nstep_raises_before_mutation():
-    sim = Sim(1)
-    sim.add_subnet(2, 2, MPR_PARM, 1, 0, 3, 1, dt=DT)
-    sim.set_opts(1, DT, 1)
-    x0 = np.zeros((2, 2, 1, 1), np.float32)
-    x0[0, :, 0, :] = 0.25
-    sim.set_subnet_state(0, x0)
-    with pytest.raises(ValueError, match="nstep must be non-negative"):
-        sim.run(-1, 1, None, None)
-    assert sim.t_abs() == 0
-    np.testing.assert_array_equal(sim.get_subnet_state(0), x0)
+    params = [1.0, 0.0, 1.0, 15.0, -5.0, 1.0]
+    sn = _mpr_subnet_spec("sn0", 2, 3, params, dt=DT, integ="heun", voi=(0,))
+    cnet = ir.compile_network(ir.NetworkSpec(subnets=[sn]))
+    mplan = ir.plan_monitors(cnet, [])
+    runner = ir.IrRunner(cnet, mplan)
+    x0 = np.zeros((2, 2, 1), np.float32)
+    x0[0, :, 0] = 0.25
+    runner.set_initial_state(0, x0)
+    with pytest.raises(ValueError, match="n_steps must be >= 0"):
+        runner.run(-1)
+    assert runner.t_abs == 0
+    np.testing.assert_array_equal(runner.state(0), x0)
 
 
 def test_set_subnet_state_strided_matches_contiguous():
-    """Fortran-ordered and strided-sliced 4D float32 views match C-contiguous bit-for-bit."""
-    n_node, n_svar, n_modes, width = 4, 2, 1, 4
+    """Fortran-ordered and strided-sliced 3D float32 views match C-contiguous bit-for-bit."""
+    n_node, n_svar, n_modes = 4, 2, 1
     w, idx, ptr, del_, horizon = _make_csr(n_node, seed=11)
-    params = np.broadcast_to(
-        np.array([1.0, 0.0, 1.0, 15.0, -5.0, 1.0], np.float32)[None, :, None],
-        (n_node, MPR_PARM, width),
-    ).copy()
+    params = [1.0, 0.0, 1.0, 15.0, -5.0, 1.0]
 
-    # Distinct values across every (sv, node, mode, lane) so raw memcpy on a
+    # Distinct values across every (sv, node, mode) so raw memcpy on a
     # non-contiguous view would scramble state and history.
-    x0_c = np.arange(1, n_svar * n_node * n_modes * width + 1, dtype=np.float32)
-    x0_c = (x0_c * np.float32(0.025)).reshape(n_svar, n_node, n_modes, width)
+    x0_c = np.arange(1, n_svar * n_node * n_modes + 1, dtype=np.float32)
+    x0_c = (x0_c * np.float32(0.025)).reshape(n_svar, n_node, n_modes)
     x0_c[1] = -x0_c[1]
 
     x0_f = np.asfortranarray(x0_c)
     assert not x0_f.flags["C_CONTIGUOUS"]
     assert x0_f.flags["F_CONTIGUOUS"]
 
-    padded = np.full((n_svar * 2, n_node * 2, n_modes, width * 2), -999.0, dtype=np.float32)
-    padded[::2, ::2, :, ::2] = x0_c
-    x0_strided = padded[::2, ::2, :, ::2]
+    padded = np.full((n_svar * 2, n_node * 2, n_modes * 2), -999.0, dtype=np.float32)
+    padded[::2, ::2, ::2] = x0_c
+    x0_strided = padded[::2, ::2, ::2]
     assert not x0_strided.flags["C_CONTIGUOUS"]
     assert not x0_strided.flags["F_CONTIGUOUS"]
 
+    sn = _mpr_subnet_spec("sn0", n_node, horizon, params, dt=DT, integ="heun", voi=(0, 1))
+    proj = _linear_proj_spec("p0", 0, 0, w, idx, ptr, del_, 1.2)
+    cnet = ir.compile_network(
+        ir.NetworkSpec(
+            subnets=[sn],
+            projections=[proj],
+            coupling_schedule=ir.CouplingStageMode.OncePerStep,
+            profile=ir.ScientificProfile.HybridLegacy,
+        )
+    )
+    mplan = ir.plan_monitors(
+        cnet,
+        [
+            ir.MonitorSpec(
+                kind=ir.MonitorKind.TemporalAverage,
+                scope=ir.MonitorScope.Local,
+                subnet_idx=0,
+                period=2 * DT,
+                sample_mode=ir.SampleMode.WindowAverage,
+                mode_reduction=ir.ModeReduction.Sum,
+                flush_partial_tail=True,
+            )
+        ],
+    )
+
     def _run_with_state(x_init):
-        sim = Sim(width)
-        sim.add_subnet(n_node, n_svar, MPR_PARM, 1, 0, horizon, n_modes, dt=DT)
-        sim.add_projection(0, 0, w, idx, ptr, del_, 0, np.array([0], np.int32), 0, 2, 1.0)
-        sim.set_cfun_params(0, np.broadcast_to(
-            np.array([[1.2], [0.0]], np.float32), (2, width)).copy())
-        sim.set_voi(0, [0, 1])
-        sim.set_opts(1, DT, 2)
-        sim.set_subnet_params(0, params)
-        sim.set_subnet_state(0, x_init)
-        st = sim.get_subnet_state(0).copy()
-        buf = sim.get_subnet_buf(0).copy()
-        out = np.asarray(sim.run(20, 0, None, None)[0]).copy()
+        runner = ir.IrRunner(cnet, mplan)
+        runner.set_initial_state(0, x_init)
+        st = np.asarray(runner.state(0)).copy()
+        buf = np.asarray(runner.hist_ring(0)).copy()
+        out = np.asarray(runner.run(20)[0][1]).copy()
         return st, buf, out
 
     st_c, buf_c, out_c = _run_with_state(x0_c)
@@ -333,75 +472,82 @@ def test_set_subnet_state_strided_matches_contiguous():
 def test_sim_bounds_checks():
     """OOB subnet, projection, cvar, and CSR ptr/idx indices raise instead of crashing."""
     err = (IndexError, ValueError, RuntimeError)
-    n_node, width = 3, 1
-    sim = Sim(width)
-    sim.add_subnet(n_node, 2, MPR_PARM, 1, 0, 4, 1, dt=DT)
+    n_node = 3
+    params = [1.0, 0.0, 1.0, 15.0, -5.0, 1.0]
+    base_sn = _mpr_subnet_spec("sn0", n_node, 4, params, dt=DT, integ="heun", voi=(0,))
+    cnet_base = ir.compile_network(ir.NetworkSpec(subnets=[base_sn]))
+    runner = ir.IrRunner(cnet_base, ir.plan_monitors(cnet_base, []))
 
-    good_p = np.zeros((n_node, MPR_PARM, width), np.float32)
-    good_x = np.zeros((2, n_node, 1, width), np.float32)
-    good_cfp = np.zeros((2, width), np.float32)
+    good_x = np.zeros((2, n_node, 1), np.float32)
     good_w = np.array([1.0], np.float32)
-    good_idx = np.array([0], np.uint32)
-    good_ptr = np.array([0, 1, 1, 1], np.uint32)
-    good_del = np.array([1], np.uint32)
-    good_src_cv = np.array([0], np.int32)
+    good_idx = np.array([0], np.int32)
+    good_ptr = np.array([0, 1, 1, 1], np.int32)
+    good_del = np.array([1], np.int32)
+    good_ch = [ir.ChannelSpec(src_cvars=[0], tgt_cvar=0, target_scale=1.0, tgt_state_cvar=0)]
 
-    # OOB subnet index si
+    # OOB subnet index si on IrRunner
     for bad_si in (-1, 1):
         with pytest.raises(err):
-            sim.set_subnet_params(bad_si, good_p)
+            runner.set_initial_state(bad_si, good_x)
         with pytest.raises(err):
-            sim.set_subnet_state(bad_si, good_x)
+            runner.state(bad_si)
         with pytest.raises(err):
-            sim.get_subnet_state(bad_si)
+            runner.coupling(bad_si)
         with pytest.raises(err):
-            sim.set_voi(bad_si, [0])
-        with pytest.raises(err):
-            sim.set_voi_specs(bad_si, [0, 0, 0])
+            runner.hist_ring(bad_si)
 
-    # OOB projection index pi (no projections added yet, then 1 added)
-    for bad_pi in (-1, 0):
-        with pytest.raises(err):
-            sim.set_cfun_params(bad_pi, good_cfp)
+    def _compile_with_proj(**overrides):
+        kw = dict(
+            name="p0",
+            src_subnet=0,
+            tgt_subnet=0,
+            weights=good_w,
+            indices=good_idx,
+            indptr=good_ptr,
+            idelays=good_del,
+            channels=good_ch,
+            coupling_kind=ir.CouplingKind.Linear,
+            coupling_params=np.array([1.0, 0.0], np.float32),
+            scale=1.0,
+        )
+        kw.update(overrides)
+        return ir.compile_network(
+            ir.NetworkSpec(subnets=[base_sn], projections=[ir.ProjectionSpec(**kw)])
+        )
 
-    # OOB src_sn / tgt_sn in add_projection
+    # OOB src_subnet / tgt_subnet
     for src_sn, tgt_sn in ((-1, 0), (1, 0), (0, -1), (0, 1)):
         with pytest.raises(err):
-            sim.add_projection(src_sn, tgt_sn, good_w, good_idx, good_ptr,
-                               good_del, 0, good_src_cv, 0, 2, 1.0)
+            _compile_with_proj(src_subnet=src_sn, tgt_subnet=tgt_sn)
 
-    # OOB target / source cvar in add_projection
-    for bad_tgt_cv in (-1, 1):
+    # OOB target / source cvar (MontbrioPazoRoxin has n_cvar=2, n_svar=2)
+    for bad_tgt_cv in (-1, 2):
         with pytest.raises(err):
-            sim.add_projection(0, 0, good_w, good_idx, good_ptr,
-                               good_del, 0, good_src_cv, bad_tgt_cv, 2, 1.0)
-    for bad_src_cv in (np.array([-1], np.int32), np.array([2], np.int32)):
+            _compile_with_proj(
+                channels=[ir.ChannelSpec(src_cvars=[0], tgt_cvar=bad_tgt_cv, target_scale=1.0)]
+            )
+    for bad_src_cv in ([-1], [2]):
         with pytest.raises(err):
-            sim.add_projection(0, 0, good_w, good_idx, good_ptr,
-                               good_del, 0, bad_src_cv, 0, 2, 1.0)
+            _compile_with_proj(
+                channels=[ir.ChannelSpec(src_cvars=bad_src_cv, tgt_cvar=0, target_scale=1.0)]
+            )
 
     # Invalid CSR ptr (wrong length, non-monotonic, ptr[-1] != nnz)
     for bad_ptr in (
-        np.array([0, 1], np.uint32),
-        np.array([0, 2, 1, 1], np.uint32),
-        np.array([0, 1, 1, 2], np.uint32),
+        np.array([0, 1], np.int32),
+        np.array([0, 2, 1, 1], np.int32),
+        np.array([0, 1, 1, 2], np.int32),
     ):
         with pytest.raises(err):
-            sim.add_projection(0, 0, good_w, good_idx, bad_ptr,
-                               good_del, 0, good_src_cv, 0, 2, 1.0)
+            _compile_with_proj(indptr=bad_ptr)
 
     # OOB CSR source node index idx >= n_src_node
     with pytest.raises(err):
-        sim.add_projection(0, 0, good_w, np.array([n_node], np.uint32),
-                           good_ptr, good_del, 0, good_src_cv, 0, 2, 1.0)
+        _compile_with_proj(indices=np.array([n_node], np.int32))
 
-    # Valid projection succeeds, then pi=1 and pi=-1 still fail
-    sim.add_projection(0, 0, good_w, good_idx, good_ptr,
-                       good_del, 0, good_src_cv, 0, 2, 1.0)
-    sim.set_cfun_params(0, good_cfp)
-    for bad_pi in (-1, 1):
-        with pytest.raises(err):
-            sim.set_cfun_params(bad_pi, good_cfp)
+    # Valid projection succeeds
+    cnet_ok = _compile_with_proj()
+    assert cnet_ok.n_projections == 1
 
 
 def test_active_isa_and_probe():

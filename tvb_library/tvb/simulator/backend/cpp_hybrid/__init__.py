@@ -17,19 +17,40 @@ Notebook-facing helpers
 """
 
 try:
-    from ._cpp_hybrid import Sim, enable_generic_dfuns  # noqa: F401
-    from .backend import CppHybridBackend, SweepResult  # noqa: F401
+    from ._cpp_hybrid import (  # noqa: F401
+        OnlineFeatureAccum,
+        active_isa,
+        balloon_windkessel_nominal_params,
+        compute_features,
+        cpp_executor_supported,
+        generic_model_table,
+        ir,
+    )
+    from .backend import CompiledCppSim, CppHybridBackend, SweepResult  # noqa: F401
     _HAS_EXTENSION = True
 except ImportError:
     _HAS_EXTENSION = False
-    Sim = None
-    enable_generic_dfuns = None
     try:
         from tvb.simulator.backend.hybrid_common import SweepResult  # noqa: F401
     except ImportError:
         SweepResult = None
 
 __all__ = [
-    "Sim", "enable_generic_dfuns", "SweepResult",
+    "SweepResult",
     "features",
-] + (["CppHybridBackend", "notebook"] if _HAS_EXTENSION else [])
+] + (
+    [
+        "CppHybridBackend",
+        "CompiledCppSim",
+        "OnlineFeatureAccum",
+        "active_isa",
+        "balloon_windkessel_nominal_params",
+        "compute_features",
+        "cpp_executor_supported",
+        "generic_model_table",
+        "ir",
+        "notebook",
+    ]
+    if _HAS_EXTENSION
+    else []
+)

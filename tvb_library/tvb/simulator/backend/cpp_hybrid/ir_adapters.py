@@ -1471,9 +1471,13 @@ def _extract_eeg_ref_vec(
     gain: Optional[np.ndarray] = None,
 ) -> Optional[np.ndarray]:
     """Build full length-``n_sensors`` EEG reference subtraction vector (or None)."""
+    from tvb.simulator import monitors as tvb_mon
+
     is_classic = profile == ir.ScientificProfile.ClassicCompat
+    is_hybrid_legacy = profile == ir.ScientificProfile.HybridLegacy
+    use_legacy_ref = is_classic or is_hybrid_legacy
     valid_usable: Optional[np.ndarray] = None
-    if not is_classic:
+    if not use_legacy_ref:
         valid_usable = np.ones(n_sensors, dtype=bool)
         sensors_obj = getattr(mon, "sensors", None)
         if sensors_obj is not None and getattr(sensors_obj, "usable", None) is not None:
@@ -1489,7 +1493,7 @@ def _extract_eeg_ref_vec(
     if ref_name:
         ref = np.zeros(n_sensors, dtype=np.float32)
         if str(ref_name).lower() == "average":
-            if is_classic:
+            if use_legacy_ref:
                 ref[:] = 1.0 / float(n_sensors)
             else:
                 n_valid = int(np.sum(valid_usable))
@@ -1514,12 +1518,15 @@ def _extract_eeg_ref_vec(
                 f"EEG reference {ref_name!r} not found in sensor labels."
             )
         ref_idx = labels.index(str(ref_name))
-        if not is_classic and valid_usable is not None and not bool(valid_usable[ref_idx]):
+        if not use_legacy_ref and valid_usable is not None and not bool(valid_usable[ref_idx]):
             raise ValueError(
                 f"EEG reference electrode {ref_name!r} (index {ref_idx}) is unusable or non-finite."
             )
         ref[ref_idx] = 1.0
         return ref
+
+    if is_hybrid_legacy and isinstance(mon, tvb_mon.EEG):
+        return None
 
     raw_ref = getattr(mon, "_ref_vec", None)
     if raw_ref is None:
@@ -1748,6 +1755,13 @@ def _lower_monitor(
                 mon, n_sensors, profile=profile, gain=gain_arr
             )
             if ref_vec is not None:
+                spec.ref_vec = ref_vec
+        elif is_hybrid_legacy and type(mon) is tvb_mon.Projection:
+            ref_vec = _extract_eeg_ref_vec(
+                mon, n_sensors, profile=profile, gain=gain_arr
+            )
+            if ref_vec is not None:
+                spec.kind = ir.MonitorKind.EEG
                 spec.ref_vec = ref_vec
 
         obs = getattr(mon, "obsnoise", None)
@@ -4364,6 +4378,11 @@ def lower_hybrid_network(
             packed_derived = np.ascontiguousarray(
                 dfungen.pack_derived_data(model), dtype=np.float32
             ).ravel()
+            if packed_derived.size == 0 and hasattr(model, "configure"):
+                model.configure()
+                packed_derived = np.ascontiguousarray(
+                    dfungen.pack_derived_data(model), dtype=np.float32
+                ).ravel()
             if packed_derived.size != expected_derived:
                 raise ValueError(
                     f"{model_info.name}: packed derived_data size ({packed_derived.size}) "
@@ -4411,7 +4430,21 @@ def lower_hybrid_network(
 
         node_idx = getattr(sn, "node_indices", None)
         if node_idx is not None:
-            sn_spec.node_indices = np.ascontiguousarray(node_idx, dtype=np.int32).ravel()
+            node_idx_raw = np.asarray(node_idx)
+            if (
+                node_idx_raw.dtype.kind in "iu"
+                and node_idx_raw.size == n_nodes
+                and (
+                    node_idx_raw.size == 0
+                    or (
+                        int(np.min(node_idx_raw)) >= np.iinfo(np.int32).min
+                        and int(np.max(node_idx_raw)) <= np.iinfo(np.int32).max
+                    )
+                )
+            ):
+                sn_spec.node_indices = np.ascontiguousarray(
+                    node_idx_raw, dtype=np.int32
+                ).ravel()
 
         # Optional hybrid surface region map & local connectivity
         sn_rm = getattr(sn, "surface_region_mapping", None)
@@ -4508,7 +4541,23 @@ def lower_hybrid_network(
                         f"Stimulus spatial size {spatial.size} != n_nodes ({n_nodes}) "
                         f"for subnetwork {sn.name!r}."
                     )
-                target_indices = [int(i) for i in np.atleast_1d(st.target_cvar)]
+                target_slots = np.asarray(st.target_cvar)
+                if target_slots.ndim != 1 or target_slots.size == 0:
+                    raise ValueError(
+                        f"Stimulus for subnetwork {sn.name!r} must have a "
+                        f"non-empty 1D target_cvar array; got shape {target_slots.shape}."
+                    )
+                if target_slots.dtype.kind not in "iu":
+                    raise ValueError(
+                        f"Stimulus for subnetwork {sn.name!r} has "
+                        f"non-integer target_cvar {target_slots.tolist()}."
+                    )
+                target_indices = [int(i) for i in target_slots]
+                if any(i < 0 or i >= int(model_info.n_cvar) for i in target_indices):
+                    raise ValueError(
+                        f"Stimulus for subnetwork {sn.name!r} has target "
+                        f"slots {target_indices} outside [0, {int(model_info.n_cvar) - 1}]."
+                    )
                 temporal_eq_obj = getattr(pat, "temporal", None)
                 if _is_stock_analytic_temporal_equation(temporal_eq_obj):
                     stim_specs.append(

@@ -45,7 +45,7 @@ SPEED = 2.0
 def cpp_extension():
     # Match the optional-extension convention used by the hybrid suite. CPP CI
     # builds the extension; a run with this fixture skipped is not parity evidence.
-    pytest.importorskip("tvb.simulator.backend.cpp_hybrid")
+    pytest.importorskip("tvb.simulator.backend.cpp_hybrid._cpp_hybrid")
 
 
 def _make_connectivity(delay_steps):

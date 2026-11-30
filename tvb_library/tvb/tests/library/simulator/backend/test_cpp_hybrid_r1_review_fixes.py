@@ -639,43 +639,88 @@ def test_r1_b3_reduced_set_and_surface_v1_refusal_and_v2_parity():
         max_diff = float(np.max(np.abs(y_v2[..., 0] - y_py[..., 0])))
         assert max_diff < 1e-3, f"ReducedSetFitzHughNagumo ({label}) max_diff={max_diff}"
 
-        # v1-only compile() and return_snapshot=True must refuse instead of executing baked defaults.
-        with pytest.raises(ValueError):
-            backend.compile(_build_fhn_nets(factory))
-        with pytest.raises(ValueError):
-            backend.run_network(
-                _build_fhn_nets(factory),
-                nstep=4,
-                initial_states=[x0.copy()],
-                monitors=[monitors.Raw()],
-                return_snapshot=True,
-            )
+        # v2 compile() and return_snapshot=True both execute with full parity.
+        compiled_fhn = backend.compile(_build_fhn_nets(factory))
+        raw_compiled = compiled_fhn.run(
+            n_steps,
+            initial_states=[x0.copy()],
+            monitors=[monitors.Raw()],
+        )
+        _, y_compiled = raw_compiled[0][0]
+        max_diff_compiled = float(np.max(np.abs(y_compiled[..., 0] - y_py[..., 0])))
+        assert max_diff_compiled < 1e-3, (
+            f"ReducedSetFitzHughNagumo compile() ({label}) max_diff={max_diff_compiled}"
+        )
 
-    # Cortical surface NetworkSet must also refuse v1 compile().
-    conn = _make_connectivity(dt=0.05)
-    ctx = _make_synthetic_cortex(conn, coupling_strength=0.6)
-    lcp = LocalConnectivityProjection.from_cortex(ctx)
-    intra_surf = IntraProjection(
-        weights=sp.csr_matrix(ASYM_WEIGHTS_3.copy()),
-        lengths=sp.csr_matrix(conn.tract_lengths.copy()),
-        cv=1.0,
-        dt=0.05,
-        scale=1.0,
-        source_cvar=np.array([0], dtype=int),
-        target_cvar=np.array([0], dtype=int),
-        cfun=hybrid_coupling.Linear(a=np.array([0.05]), b=np.array([0.0])),
+        raw_snap, snap = backend.run_network(
+            _build_fhn_nets(factory),
+            nstep=n_steps,
+            initial_states=[x0.copy()],
+            monitors=[monitors.Raw()],
+            return_snapshot=True,
+        )
+        _, y_snap = raw_snap[0][0]
+        assert snap["step"] == n_steps
+        max_diff_snap = float(np.max(np.abs(y_snap[..., 0] - y_py[..., 0])))
+        assert max_diff_snap < 1e-3, (
+            f"ReducedSetFitzHughNagumo return_snapshot=True ({label}) max_diff={max_diff_snap}"
+        )
+
+    # Cortical surface NetworkSet now compiles, snapshots, and matches Python on v2.
+    def _build_surf_nets() -> NetworkSet:
+        conn = _make_connectivity(dt=0.05)
+        ctx = _make_synthetic_cortex(conn, coupling_strength=0.6)
+        lcp = LocalConnectivityProjection.from_cortex(ctx)
+        intra_surf = IntraProjection(
+            weights=sp.csr_matrix(ASYM_WEIGHTS_3.copy()),
+            lengths=sp.csr_matrix(conn.tract_lengths.copy()),
+            cv=1.0,
+            dt=0.05,
+            scale=1.0,
+            source_cvar=np.array([0], dtype=int),
+            target_cvar=np.array([0], dtype=int),
+            cfun=hybrid_coupling.Linear(a=np.array([0.05]), b=np.array([0.0])),
+        )
+        sn_surf = Subnetwork(
+            name="cortex",
+            model=models.WilsonCowan(variables_of_interest=("E", "I")),
+            scheme=integrators.HeunDeterministic(dt=0.05),
+            nnodes=6,
+            projections=[intra_surf],
+            local_connectivity=lcp,
+        ).configure()
+        return NetworkSet(subnets=[sn_surf], projections=[]).configure()
+
+    wc_probe = models.WilsonCowan(variables_of_interest=("E", "I"))
+    wc_probe.configure()
+    x0_surf = _make_interior_ic(wc_probe, n_nodes=6, horizon=1, seed=303)[0]
+    surf_steps = 8
+
+    [(_, y_surf_py)] = _run_hybrid_sim(
+        _build_surf_nets(),
+        [monitors.Raw()],
+        surf_steps * 0.05,
+        "python",
+        [x0_surf.copy()],
     )
-    sn_surf = Subnetwork(
-        name="cortex",
-        model=models.WilsonCowan(variables_of_interest=("E", "I")),
-        scheme=integrators.HeunDeterministic(dt=0.05),
-        nnodes=6,
-        projections=[intra_surf],
-        local_connectivity=lcp,
-    ).configure()
-    ns_surf = NetworkSet(subnets=[sn_surf], projections=[]).configure()
-    with pytest.raises((NotImplementedError, ValueError)):
-        backend.compile(ns_surf)
+    compiled_surf = backend.compile(_build_surf_nets())
+    _, y_surf_compiled = compiled_surf.run(
+        surf_steps,
+        initial_states=[x0_surf.copy()],
+        monitors=[monitors.Raw()],
+    )[0][0]
+    assert float(np.max(np.abs(y_surf_compiled[..., 0] - y_surf_py[..., 0]))) < 1e-3
+
+    raw_surf_snap, surf_snap = backend.run_network(
+        _build_surf_nets(),
+        nstep=surf_steps,
+        initial_states=[x0_surf.copy()],
+        monitors=[monitors.Raw()],
+        return_snapshot=True,
+    )
+    _, y_surf_snap = raw_surf_snap[0][0]
+    assert surf_snap["step"] == surf_steps
+    assert float(np.max(np.abs(y_surf_snap[..., 0] - y_surf_py[..., 0]))) < 1e-3
 
 
 # ---------------------------------------------------------------------------
@@ -1296,9 +1341,9 @@ def test_sol_b1_r1_b8_sweep_v2_and_run_network_v2_semantics():
     assert prog_calls and prog_calls[-1] == (2, 2)
     assert res_prog.online_features is not None and set(res_prog.online_features.keys()) == {"fast", "slow"}
 
-    # 7c. _run_network_v2 on multi-subnet homogeneous-VOI NetworkSet returns per-subnet split outputs,
+    # 7c. run_network on multi-subnet homogeneous-VOI NetworkSet returns per-subnet split outputs,
     #     and monitors=None with K_j > 1 returns master-grid ZOH with legacy timestamps.
-    outs_split = backend._run_network_v2(
+    outs_split = backend.run_network(
         _build_multi_dt_ns(),
         nstep=8,
         initial_states=[x0_f.copy(), x0_s.copy()],
@@ -1307,7 +1352,7 @@ def test_sol_b1_r1_b8_sweep_v2_and_run_network_v2_semantics():
     assert len(outs_split) == 1
     assert len(outs_split[0]) == 2  # split per subnet
 
-    outs_none = backend._run_network_v2(
+    outs_none = backend.run_network(
         _build_multi_dt_ns(),
         nstep=8,
         initial_states=[x0_f.copy(), x0_s.copy()],
