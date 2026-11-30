@@ -128,10 +128,10 @@ if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
   )
 
   target_compile_options(_cpp_hybrid PRIVATE
-    -O3 -funroll-loops -ffp-contract=off -msimd128 -Wno-unknown-pragmas
+    -O3 -funroll-loops -ffp-contract=off -msimd128 -fexceptions -Wno-unknown-pragmas
   )
   target_link_options(_cpp_hybrid PRIVATE
-    -sLINKABLE=1 -sEXPORT_ALL=1 -sWASM=1 -sSIDE_MODULE=1
+    -fexceptions -sLINKABLE=1 -sEXPORT_ALL=1 -sWASM=1 -sSIDE_MODULE=1
     -sWASM_BIGINT -sALLOW_MEMORY_GROWTH=1
   )
 else()
@@ -648,7 +648,8 @@ if(TVB_CPP_BUILD_TESTS)
       -O2 -ffp-contract=off -Wno-unknown-pragmas
     )
     if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-      target_compile_options(cph_unit_tests PRIVATE -msimd128)
+      target_compile_options(cph_unit_tests PRIVATE -msimd128 -fexceptions)
+      target_link_options(cph_unit_tests PRIVATE -fexceptions)
     endif()
     if(_tvb_use_multi_isa_x86)
       target_compile_definitions(cph_unit_tests PRIVATE CPH_MULTI_ISA_X86=1)
@@ -742,7 +743,8 @@ if(TVB_CPP_BUILD_TESTS)
       -O2 -ffp-contract=off -Wno-unknown-pragmas
     )
     if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-      target_compile_options(cph_ir_unit_tests PRIVATE -msimd128)
+      target_compile_options(cph_ir_unit_tests PRIVATE -msimd128 -fexceptions)
+      target_link_options(cph_ir_unit_tests PRIVATE -fexceptions)
     endif()
     if(_tvb_use_multi_isa_x86)
       set_source_files_properties(
