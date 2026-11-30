@@ -28,6 +28,7 @@ class _GeneratedLibrary:
     ids: dict
     metadata: dict
     function_pointer: int
+    lib_path: str = ""
 
 
 _GEN_LIB = {}        # library path -> _GeneratedLibrary; handles never evicted
@@ -995,7 +996,7 @@ class CppHybridBackend:
             lib = ctypes.CDLL(key)
             fn = ctypes.cast(lib.cph_generic_dfun, ctypes.c_void_p).value
             # Never evict a loaded handle: native subnets retain raw pointers.
-            _GEN_LIB[key] = _GeneratedLibrary(lib, dict(ids), dict(meta), fn)
+            _GEN_LIB[key] = _GeneratedLibrary(lib, dict(ids), dict(meta), fn, key)
         entry = _GEN_LIB[key]
         # Informational aliases for the most recently resolved library only.
         # Dispatch and parameter packing use the owning entry, not these aliases.
@@ -2579,56 +2580,6 @@ class CppHybridBackend:
                 targets.append(("model", desc["subnet"], desc["param"]))
         return targets, sweep_values
 
-    def _apply_sweep_group(self, sim, analysis, targets, group_values, width):
-        """Set per-lane swept parameters on one lane-group sim.
-
-        group_values: (width, n_dims)
-        """
-        group_size = group_values.shape[0]
-        cp_by_proj = {}
-        pp_by_sn = {}
-        for d, tgt in enumerate(targets):
-            vals = group_values[:, d]  # (group_size,)
-            if tgt[0] == "cfun":
-                _, pname, pidx = tgt
-                matched = False
-                for pi, pr in enumerate(analysis.projections):
-                    if (pr.name == pname or pr.lookup == pname
-                            or pr.lookup.endswith("." + pname)):
-                        matched = True
-                        if pr.n_cfun_parm:
-                            cp = cp_by_proj.get(pi)
-                            if cp is None:
-                                cp = np.broadcast_to(
-                                    pr.cfun_params[:, None],
-                                    (pr.n_cfun_parm, width),
-                                ).copy()
-                                cp_by_proj[pi] = cp
-                            if pr.cfun_id == 8 and pidx == 0 and pr.cfun_use_classic:
-                                cp[pidx, :group_size] = vals * vals
-                            else:
-                                cp[pidx, :group_size] = vals
-                if not matched:
-                    raise ValueError(f"Projection '{pname}' not found in sweep")
-            else:
-                _, sname, attr = tgt
-                si = next(i for i, sn in enumerate(analysis.subnets)
-                          if sn.name == sname)
-                sn = analysis.subnets[si]
-                k = sn.parm_index[attr]
-                pp = pp_by_sn.get(si)
-                if pp is None:
-                    pp = np.broadcast_to(
-                        sn.params[:, :, None],
-                        (sn.n_nodes, sn.n_parm, width),
-                    ).copy()
-                    pp_by_sn[si] = pp
-                pp[:, k, :group_size] = vals[None, :]
-        for pi, cp in cp_by_proj.items():
-            sim.set_cfun_params(pi, cp)
-        for si, pp in pp_by_sn.items():
-            sim.set_subnet_params(si, pp)
-
     _ONLINE_FEATURE_NAMES = frozenset({
         "mean", "var", "std", "min", "max", "rms", "abs_energy",
         "average_power", "auc", "auc_trapz", "zero_crossing",
@@ -2673,7 +2624,9 @@ class CppHybridBackend:
         subnets = list(network_set.subnets)
         cs = int(chunk_size) if chunk_size is not None else 1
         eff_bold_period = float(bold_period) if bold_period is not None else 2000.0
-        eff_retain_traces = bool(retain_traces) and monitor not in ("none", "features")
+        want_traces = bool(retain_traces) and monitor not in ("none", "features")
+        has_bw = bw is not None
+        eff_retain_traces = want_traces or has_bw
 
         str_feats = []
         call_feats = []
@@ -2688,7 +2641,7 @@ class CppHybridBackend:
                         f"Unsupported sweep feature {f!r}; expected a feature name "
                         "string or callable."
                     )
-        if call_feats and not eff_retain_traces:
+        if call_feats and not want_traces:
             raise ValueError(
                 "Callable feature extractors require retain_traces=True with a "
                 "trace monitor (e.g. monitor='tavg', 'raw', 'subsample', or 'bold'); "
@@ -2699,20 +2652,38 @@ class CppHybridBackend:
         ir_subnet_monitors = {}
 
         if monitor == "tavg":
-            for sn in subnets:
-                ir_subnet_monitors[sn.name] = [
-                    TemporalAverage(period=max(float(sn.scheme.dt), float(dt0) * cs))
-                ]
+            if want_traces or str_feats:
+                for sn in subnets:
+                    ir_subnet_monitors[sn.name] = [
+                        TemporalAverage(
+                            period=max(float(sn.scheme.dt), float(dt0) * cs)
+                        )
+                    ]
         elif monitor == "raw":
             for sn in subnets:
-                ir_subnet_monitors[sn.name] = [Raw()]
+                if cs > 1 and want_traces:
+                    ir_subnet_monitors[sn.name] = [
+                        TemporalAverage(
+                            period=max(float(sn.scheme.dt), float(dt0) * cs)
+                        ),
+                        Raw(),
+                    ]
+                else:
+                    ir_subnet_monitors[sn.name] = [Raw()]
         elif monitor == "subsample":
             for sn in subnets:
-                ir_subnet_monitors[sn.name] = [
-                    SubSample(
-                        period=max(float(sn.scheme.dt), float(dt0) * int(monitor_period))
-                    )
-                ]
+                sub_mon = SubSample(
+                    period=max(float(sn.scheme.dt), float(dt0) * int(monitor_period))
+                )
+                if want_traces:
+                    ir_subnet_monitors[sn.name] = [
+                        TemporalAverage(
+                            period=max(float(sn.scheme.dt), float(dt0) * cs)
+                        ),
+                        sub_mon,
+                    ]
+                else:
+                    ir_subnet_monitors[sn.name] = [sub_mon]
         elif monitor == "bold":
             for sn in subnets:
                 ir_subnet_monitors[sn.name] = [Bold(period=eff_bold_period)]
@@ -2785,9 +2756,9 @@ class CppHybridBackend:
 
         if monitor == "bold":
             dt_samp = eff_bold_period
-        elif monitor == "subsample":
+        elif monitor == "subsample" and not want_traces:
             dt_samp = dt0 * int(monitor_period)
-        elif monitor == "raw":
+        elif monitor == "raw" and (cs == 1 or not want_traces):
             dt_samp = dt0
         else:
             dt_samp = dt0 * cs
@@ -2795,7 +2766,7 @@ class CppHybridBackend:
             {"fs": (1.0 / dt_samp) if dt_samp > 0.0 else 1.0}
             if str_feats else None
         )
-        want_ctavg = bool(eff_retain_traces) and monitor in ("tavg", "raw", "subsample")
+        want_ctavg = bool(want_traces) and monitor in ("tavg", "raw", "subsample")
 
         res = _ir_adapters.run_ir_sweep_result(
             network_set,
@@ -2825,21 +2796,27 @@ class CppHybridBackend:
             node_indices=node_indices,
         )
 
+        eff_workers_label = eff_threads if eff_threads > 0 else _default_workers()
+        res.backend = f"cpp-simd(width={int(width)},workers={eff_workers_label})"
+
         if call_feats:
             from . import features as _feat_mod
-            trace_map = (
-                res.bold
-                if (monitor == "bold" and res.bold)
-                else (
-                    res.raw
-                    if (monitor in ("raw", "subsample") and res.raw)
-                    else res.tavg
-                )
-            )
+            if monitor == "bold" and res.bold:
+                trace_map = res.bold
+                call_dt_samp = eff_bold_period
+            elif monitor == "subsample" and res.raw:
+                trace_map = res.raw
+                call_dt_samp = dt0 * int(monitor_period)
+            elif monitor == "raw" and res.raw:
+                trace_map = res.raw
+                call_dt_samp = dt0
+            else:
+                trace_map = res.tavg
+                call_dt_samp = dt0 * cs
             if trace_map:
                 if res.online_features is None:
                     res.online_features = {}
-                fs_val = (1.0 / dt_samp) if dt_samp > 0.0 else 1.0
+                fs_val = (1.0 / call_dt_samp) if call_dt_samp > 0.0 else 1.0
                 for sn in subnets:
                     if sn.name not in trace_map:
                         continue
@@ -2901,10 +2878,8 @@ class CppHybridBackend:
         Philox4x32-10), separable stimuli, ``monitor`` in
         ``('tavg', 'raw', 'subsample', 'bold', 'none', 'features')``,
         ``bold_period``, ``chunk_size``, ``retain_traces``, and optional
-        streaming ``features``.  Automatically routes through the v2 IR sweep
-        engine for cortical surface ``local_connectivity``, ``ReducedSet*``
-        derived-parameter sweeps, ``{proj}.scale`` / ``{subnet}.stim.{idx}.scale``
-        keys, and ``retain_traces=False`` across all monitors.
+        streaming ``features``.  Executes all sweeps on the v2 typed IR
+        ``SweepRunner`` engine.
 
         ``bw`` is an additive mapping with optional ``global`` BW monitor and
         ``local`` mapping from subnetwork names to BW monitors. Each monitor
@@ -2914,7 +2889,6 @@ class CppHybridBackend:
         Each BW result uses its own physical midpoint grid; sweep rows align
         with ``sweep_values`` and padded SIMD lanes are omitted.
         """
-        import time as _time_mod
         from . import notebook as _nb_sugar
 
         _reject_balloon_windkessel_sweep(monitor, bold_period)
@@ -2968,24 +2942,16 @@ class CppHybridBackend:
                 raise ValueError("seed must be an integer")
             seed = int(seed)
 
-        online_feat_names = []
-        tier2_feat_names = []
         if features is not None:
             from . import features as _feat_mod
             for f in features:
                 if isinstance(f, str):
-                    if f in self._ONLINE_FEATURE_NAMES:
-                        online_feat_names.append(f)
-                    elif f in _feat_mod.FEATURES:
-                        tier2_feat_names.append(f)
-                    else:
+                    if f not in self._ONLINE_FEATURE_NAMES and f not in _feat_mod.FEATURES:
                         raise KeyError(
                             f"unknown feature {f!r}; choices: "
                             f"{sorted(_feat_mod.FEATURES)}"
                         )
-                elif callable(f):
-                    tier2_feat_names.append(f)
-                else:
+                elif not callable(f):
                     raise TypeError(
                         f"Unsupported sweep feature {f!r}; expected a feature name "
                         "string or callable."
@@ -3008,420 +2974,30 @@ class CppHybridBackend:
                 raise ValueError("bw supports only monitor='none' or 'tavg', without bold_period or features")
 
         # Reject Structural sweep parameters (e.g. Hopfield.dynamic,
-        # ReducedSet*.number_of_modes/nu/nv) upfront before choosing v1 vs v2.
+        # ReducedSet*.number_of_modes/nu/nv) upfront before lowering.
         self._validate_no_structural_sweep_params(network_set, params)
 
-        use_v2 = (
-            self._needs_v2_ir(
-                network_set,
-                param_grid=params,
-                monitors=monitor,
-                retain_traces=retain_traces,
-            )
-            or (not retain_traces and (bold_period is not None or bool(tier2_feat_names)))
-        )
-        if use_v2:
-            return self._sweep_v2(
-                network_set,
-                params,
-                int(nstep),
-                n_workers=n_workers,
-                monitor=monitor,
-                monitor_period=int(monitor_period),
-                bold_period=bold_period,
-                chunk_size=chunk_size,
-                initial_states=initial_states,
-                node_indices=node_indices,
-                width=width,
-                progress=bool(progress),
-                features=features,
-                noise_seeds=noise_seeds,
-                shared_noise=shared_noise,
-                rng_mode=rng_mode,
-                seed=seed,
-                bw=bw,
-                retain_traces=bool(retain_traces),
-            )
-
-        if not retain_traces and monitor == "tavg":
-            monitor = "features" if online_feat_names else "none"
-
-        targets, sweep_values = self._resolve_sweep(network_set, params)
-        analysis = self._analyse(network_set)
-        bw_global_spec, bw_local_specs, bw_gather = None, {}, None
-        if bw is not None:
-            local = bw.get("local", {})
-            global_monitor = bw.get("global")
-            compiled = CompiledCppSim(self, analysis, network_set, None, width)
-            for sn in analysis.subnets:
-                if sn.name in local:
-                    bw_local_specs[sn.name] = compiled._local_balloon_windkessel_spec(sn, 0, local[sn.name])
-            if global_monitor is not None:
-                if len(analysis.subnets) > 1:
-                    bw_gather = compiled._gathered_window_sources(analysis.dt)
-                    if not bw_gather:
-                        raise ValueError("BalloonWindkessel requires compatible regional sources and explicit node_indices")
-                else:
-                    sn = analysis.subnets[0]
-                    bw_gather = [{"n_voi": len(sn.voi) // 3, "n_node": int(sn.n_nodes),
-                                  "voi_offset": 0, "node_offset": 0, "node_indices": None}]
-                bw_global_spec = compiled._balloon_windkessel_spec(0, global_monitor, analysis.dt)
-
-        cs = int(chunk_size) if chunk_size is not None else 1
-        want_raw_stream = (
-            (monitor == "raw" and cs > 1)
-            or (monitor == "subsample")
-        )
-        want_bold = (monitor == "bold") or (bold_period is not None)
-        eff_bold_period = float(bold_period) if bold_period is not None else 2000.0
-        need_tavg = (
-            monitor in ("tavg", "raw", "subsample")
-            or bool(tier2_feat_names)
-        )
-        need_ctavg = (monitor in ("tavg", "raw", "subsample"))
-
-        results, workers, elapsed = self._sweep_impl(
-            network_set, analysis, targets, sweep_values, int(nstep),
-            initial_states, width, n_workers, _time_mod,
-            label=f"cpp-simd(width={width})", progress=progress,
-            chunk_size=cs,
-            need_tavg=need_tavg,
-            need_ctavg=need_ctavg,
-            want_raw_kind=(
-                1 if (monitor == "raw" and cs > 1)
-                else (2 if monitor == "subsample" else 0)
-            ),
+        return self._sweep_v2(
+            network_set,
+            params,
+            int(nstep),
+            n_workers=n_workers,
+            monitor=monitor,
             monitor_period=int(monitor_period),
-            want_bold=want_bold,
-            bold_period=eff_bold_period,
-            online_feat_names=online_feat_names,
+            bold_period=bold_period,
+            chunk_size=chunk_size,
+            initial_states=initial_states,
+            node_indices=node_indices,
+            width=width,
+            progress=bool(progress),
+            features=features,
             noise_seeds=noise_seeds,
             shared_noise=shared_noise,
+            rng_mode=rng_mode,
             seed=seed,
-            bw_global_spec=bw_global_spec, bw_local_specs=bw_local_specs,
-            bw_gather=bw_gather,
+            bw=bw,
+            retain_traces=bool(retain_traces),
         )
-
-        # Assemble outputs across lane groups
-        tavg = {sn.name: [] for sn in analysis.subnets} if need_tavg else {}
-        ctavg = {sn.name: [] for sn in analysis.subnets} if need_ctavg else {}
-        raw_out = (
-            {sn.name: [] for sn in analysis.subnets}
-            if monitor in ("raw", "subsample") else None
-        )
-        bold_out = (
-            {sn.name: [] for sn in analysis.subnets} if want_bold else None
-        )
-        online_out = (
-            {sn.name: {fn: [] for fn in online_feat_names}
-             for sn in analysis.subnets}
-            if online_feat_names else None
-        )
-        bold_times = None
-        bw_global_parts = []
-        bw_local_parts = {name: [] for name in bw_local_specs}
-        bw_global_times = None
-        bw_local_times = {}
-
-        for lo, hi, outs, feat_per_sn, bw_global_out in results:
-            k_lanes = hi - lo
-            if bw_global_spec is not None:
-                bt, bd = bw_global_out[0]
-                bw_global_times = np.asarray(bt, dtype=np.float64)
-                bw_global_parts.append(np.asarray(bd, dtype=np.float32).transpose(3, 0, 1, 2)[:k_lanes, :, :, :, None])
-            base = 0
-            for i, sn in enumerate(analysis.subnets):
-                if need_tavg:
-                    arr = np.asarray(outs[base], dtype=np.float32)
-                    tavg[sn.name].append(
-                        arr.transpose(3, 0, 1, 2)[:k_lanes, :, :, :, None])
-                if need_ctavg:
-                    ct = np.asarray(outs[base + 1], dtype=np.float32)
-                    ctavg[sn.name].append(
-                        ct.transpose(3, 0, 1, 2)[:k_lanes, :, :, :, None])
-                pos = base + 2
-                if want_raw_stream:
-                    r_arr = np.asarray(outs[pos + 1], dtype=np.float32)
-                    raw_out[sn.name].append(
-                        r_arr.transpose(3, 0, 1, 2)[:k_lanes, :, :, :, None])
-                    pos += 2
-                if want_bold:
-                    b_t = np.asarray(outs[pos], dtype=np.float64)
-                    b_arr = np.asarray(outs[pos + 1], dtype=np.float32)
-                    bold_out[sn.name].append(
-                        b_arr.transpose(3, 0, 1, 2)[:k_lanes, :, :, :, None])
-                    if bold_times is None:
-                        bold_times = b_t
-                    pos += 2
-                if sn.name in bw_local_specs:
-                    bw_local_times[sn.name] = np.asarray(outs[pos], dtype=np.float64)
-                    bd = np.asarray(outs[pos + 1], dtype=np.float32)
-                    bw_local_parts[sn.name].append(bd.transpose(3, 0, 1, 2)[:k_lanes, :, :, :, None])
-                    pos += 2
-                base = pos
-                if online_out is not None:
-                    fdict = feat_per_sn[i]
-                    for fn in online_feat_names:
-                        fa = np.asarray(fdict[fn], dtype=np.float64)
-                        if fn == "moments":
-                            # (n_comp, n_voi, n_node, W) -> (k_lanes, n_comp, n_voi, n_node)
-                            online_out[sn.name][fn].append(
-                                fa.transpose(3, 0, 1, 2)[:k_lanes])
-                        else:
-                            # (n_voi, n_node, W) -> (k_lanes, n_voi, n_node)
-                            online_out[sn.name][fn].append(
-                                fa.transpose(2, 0, 1)[:k_lanes])
-
-        for name in tavg:
-            tavg[name] = np.concatenate(tavg[name], axis=0)
-        for name in ctavg:
-            ctavg[name] = np.concatenate(ctavg[name], axis=0)
-        if monitor == "raw" and cs == 1 and raw_out is not None:
-            raw_out = {name: arr.copy() for name, arr in tavg.items()}
-        elif raw_out is not None:
-            for name in raw_out:
-                raw_out[name] = np.concatenate(raw_out[name], axis=0)
-        if bold_out is not None:
-            for name in bold_out:
-                bold_out[name] = np.concatenate(bold_out[name], axis=0)
-        if online_out is not None:
-            for name in online_out:
-                for fn in online_feat_names:
-                    online_out[name][fn] = np.concatenate(
-                        online_out[name][fn], axis=0)
-
-        merged = None
-        if need_tavg and tavg:
-            same_shape = len({(v.shape[2], v.shape[4]) for v in tavg.values()}) == 1
-            same_dt = len({float(sn.dt) for sn in analysis.subnets}) == 1
-            if len(analysis.subnets) == 1:
-                merged = tavg[analysis.subnets[0].name]
-            elif same_shape and same_dt:
-                if node_indices:
-                    n_global = max(
-                        max(indices) for indices in node_indices.values()) + 1
-                    ref = next(iter(tavg.values()))
-                    merged = np.zeros(
-                        (ref.shape[0], ref.shape[1], ref.shape[2],
-                         n_global, ref.shape[4]),
-                        dtype=ref.dtype,
-                    )
-                    for sn in analysis.subnets:
-                        if sn.name in node_indices:
-                            merged[:, :, :, node_indices[sn.name], :] = tavg[sn.name]
-                elif _can_merge_subnets(analysis.subnets):
-                    n_global = max(
-                        int(sn.node_indices.max())
-                        for sn in analysis.subnets
-                    ) + 1
-                    ref = next(iter(tavg.values()))
-                    merged = np.zeros(
-                        (ref.shape[0], ref.shape[1], ref.shape[2],
-                         n_global, ref.shape[4]),
-                        dtype=ref.dtype,
-                    )
-                    for sn in analysis.subnets:
-                        merged[:, :, :, sn.node_indices, :] = tavg[sn.name]
-                else:
-                    merged = np.concatenate(
-                        [tavg[sn.name] for sn in analysis.subnets], axis=3
-                    )
-
-        if need_tavg and tavg:
-            n_samples = tavg[analysis.subnets[0].name].shape[1]
-            steps_lo = np.arange(n_samples) * cs + 1
-            steps_hi = np.minimum(np.arange(n_samples) * cs + cs, int(nstep))
-            dt0_q = float(np.float32(analysis.dt))
-            times = (steps_lo + steps_hi) * 0.5 * dt0_q
-        elif want_bold and bold_times is not None:
-            times = bold_times
-        else:
-            times = np.zeros(0, dtype=np.float64)
-
-        return SweepResult(
-            tavg=tavg,
-            merged_tavg=merged,
-            ctavg=ctavg,
-            times=times,
-            sweep_values=sweep_values,
-            backend=f"cpp-simd(width={width},workers={workers})",
-            elapsed=elapsed,
-            raw=raw_out,
-            bold=bold_out,
-            param_keys=(list(params.keys()) if isinstance(params, dict)
-                        else None),
-            online_features=online_out,
-            bw_global=((bw_global_times, np.concatenate(bw_global_parts, axis=0))
-                       if bw_global_spec is not None else None),
-            bw_local={name: (bw_local_times[name], np.concatenate(parts, axis=0))
-                      for name, parts in bw_local_parts.items()},
-        )
-
-    def _sweep_impl(
-        self, network_set, analysis, targets, sweep_values, nstep,
-        initial_states, width, n_workers, _time_mod, label,
-        progress=False, chunk_size=1, need_tavg=True, need_ctavg=True,
-        want_raw_kind=0, monitor_period=1, want_bold=False, bold_period=2000.0,
-        online_feat_names=(), noise_seeds=None, shared_noise=False, seed=None,
-        bw_global_spec=None, bw_local_specs=None, bw_gather=None,
-    ):
-        n_sweeps = sweep_values.shape[0]
-        n_groups = (n_sweeps + width - 1) // width
-        t0 = _time_mod.perf_counter()
-
-        # Pre-lower separable stimuli and monitor specs once across groups
-        stim_specs_by_sn = []
-        legacy_by_sn = []
-        for sn in analysis.subnets:
-            if sn.stimuli:
-                sp_list, leg_list = self._lower_subnet_stimuli(
-                    sn, analysis.dt, int(nstep))
-                stim_specs_by_sn.append(sp_list)
-                legacy_by_sn.append(leg_list)
-            else:
-                stim_specs_by_sn.append([])
-                legacy_by_sn.append([])
-        legacy_stim_by_sn = self._build_legacy_stim_arrays(
-            analysis, legacy_by_sn, int(nstep), width, step_offset=0)
-
-        bold_specs_by_sn = []
-        if want_bold:
-            from tvb.simulator.monitors import Bold
-            for sn in analysis.subnets:
-                n_voi = len(sn.voi) // 3
-                bm = Bold(period=float(bold_period))
-                bold_specs_by_sn.append(
-                    self._monitor_attach_spec(
-                        1, bm, n_voi, sn.n_nodes, analysis.dt, cadence_K=1)
-                )
-
-        def run_group(gi):
-            lo = gi * width
-            hi = min(lo + width, n_sweeps)
-            group_vals = np.zeros((width, sweep_values.shape[1]), np.float32)
-            group_vals[: hi - lo] = sweep_values[lo:hi]
-            if (bw_global_spec is not None or bw_local_specs) and hi - lo < width:
-                group_vals[hi - lo:] = group_vals[0]
-            sim = Sim(width)
-            self._build_sim(sim, analysis, network_set, width)
-            self._apply_sweep_group(sim, analysis, targets, group_vals, width)
-            self._init_states(sim, analysis, network_set, initial_states, width)
-
-            # Stimuli (separable C++ specs + optional legacy 5D fallback)
-            for si, sp_list in enumerate(stim_specs_by_sn):
-                if sp_list:
-                    sim.set_stim_specs(si, sp_list)
-
-            # Philox4x32-10 RNG for stochastic subnets
-            for si, sn in enumerate(analysis.subnets):
-                if sn.is_stochastic:
-                    gfun = np.sqrt(
-                        2.0 * sn.noise_nsig * sn.dt).astype(np.float32)
-                    if noise_seeds is not None:
-                        lk = [
-                            (int(noise_seeds[lo + w]) & 0xFFFFFFFFFFFFFFFF)
-                            if (lo + w) < hi else
-                            ((int(noise_seeds[lo]) & 0xFFFFFFFFFFFFFFFF)
-                             if bw_global_spec is not None or bw_local_specs else 0)
-                            for w in range(width)
-                        ]
-                    elif shared_noise:
-                        base_seed = (
-                            int(seed) if seed is not None else int(sn.noise_seed)
-                        ) & 0xFFFFFFFFFFFFFFFF
-                        lk = base_seed
-                    else:
-                        base_seed = (
-                            int(seed) if seed is not None else int(sn.noise_seed)
-                        ) & 0xFFFFFFFFFFFFFFFF
-                        lk = [
-                            ((base_seed + lo + w) & 0xFFFFFFFFFFFFFFFF)
-                            if (lo + w) < hi else
-                            (((base_seed + lo) & 0xFFFFFFFFFFFFFFFF)
-                             if bw_global_spec is not None or bw_local_specs else base_seed)
-                            for w in range(width)
-                        ]
-                    sim.set_subnet_rng(
-                        si, lk, gfun, ntau=float(sn.noise_ntau))
-
-            # Optional per-subnet monitor engines (raw/subsample/bold)
-            if want_raw_kind or want_bold or bw_local_specs or bw_global_spec is not None:
-                for si, sn in enumerate(analysis.subnets):
-                    atts = []
-                    if want_raw_kind == 1:
-                        atts.append({
-                            "slot": 0, "kind": 1, "istep": 1,
-                            "cadence_K": 1, "dt": float(analysis.dt),
-                            "voi": [],
-                        })
-                    elif want_raw_kind == 2:
-                        atts.append({
-                            "slot": 0, "kind": 2,
-                            "istep": int(monitor_period),
-                            "cadence_K": 1, "dt": float(analysis.dt),
-                            "voi": [],
-                        })
-                    if want_bold:
-                        atts.append(bold_specs_by_sn[si])
-                    if sn.name in (bw_local_specs or {}):
-                        atts.append(bw_local_specs[sn.name])
-                    sim.set_monitors(si, atts)
-                if bw_global_spec is not None:
-                    sim.set_global_monitors(bw_gather, [bw_global_spec])
-                sim.monitor_begin_run()
-
-            # Optional Tier-1 online streaming features
-            if online_feat_names:
-                for si in range(len(analysis.subnets)):
-                    sim.enable_online_features(si, float(analysis.dt))
-
-            outs = sim.run(
-                int(nstep), int(chunk_size), None, legacy_stim_by_sn,
-                need_tavg=bool(need_tavg), need_ctavg=bool(need_ctavg),
-            )
-            feat_per_sn = None
-            if online_feat_names:
-                feat_per_sn = [
-                    sim.take_online_features(si, list(online_feat_names), order=4)
-                    for si in range(len(analysis.subnets))
-                ]
-            bw_global_out = (sim.take_global_monitor_outputs()
-                             if bw_global_spec is not None else None)
-            return lo, hi, outs, feat_per_sn, bw_global_out
-
-        if sys.platform == "emscripten":
-            workers = 1
-        else:
-            workers = n_workers or min(n_groups, max(1, _default_workers()))
-        results = [None] * n_groups
-        if workers == 1:
-            it = range(n_groups)
-            if progress:
-                try:
-                    import tqdm.auto
-                    it = tqdm.auto.tqdm(
-                        it, total=n_groups, desc=label, unit="lane-group")
-                except Exception:
-                    it = range(n_groups)
-            for gi in it:
-                results[gi] = run_group(gi)
-        else:
-            from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=workers) as ex:
-                futures = [ex.submit(run_group, gi) for gi in range(n_groups)]
-                it = futures
-                if progress:
-                    try:
-                        import tqdm.auto
-                        it = tqdm.auto.tqdm(
-                            futures, total=n_groups, desc=label,
-                            unit="lane-group")
-                    except Exception:
-                        it = futures
-                for gi, fut in enumerate(it):
-                    results[gi] = fut.result()
-        elapsed = _time_mod.perf_counter() - t0
-        return results, workers, elapsed
 
     def run_sweep(
         self,
@@ -3436,8 +3012,7 @@ class CppHybridBackend:
         width: Optional[int] = None,
         **monitors,
     ):
-        """Legacy hybrid sweep entry point."""
-        import time as _time_mod
+        """Legacy hybrid sweep entry point (executed via v2 IR SweepRunner)."""
         from . import notebook as _nb_sugar
 
         _reject_balloon_windkessel_sweep(bold_period, *monitors.values())
@@ -3461,45 +3036,105 @@ class CppHybridBackend:
                 ]
             else:
                 sweep_descriptor = []
-        targets = []
-        for desc in sweep_descriptor:
-            if desc["type"] == "cfun":
-                targets.append(
-                    ("cfun", desc["projection"], int(desc.get("param_idx", 0)))
-                )
-            else:
-                targets.append(("model", desc["subnet"], desc["param"]))
         self._validate_no_structural_sweep_descriptor(
             network_set, sweep_descriptor, reject_derived_recompute=True
         )
-        analysis = self._analyse(network_set)
+
+        # Build projection lookup (inter then intra) to map cfun param_idx -> attr.
+        proj_entries = []
+        for p in (getattr(network_set, "projections", None) or ()):
+            default_name = f"{p.source.name}_to_{p.target.name}"
+            raw_name = getattr(p, "name", None)
+            canonical = str(raw_name) if raw_name else default_name
+            aliases = {default_name, canonical}
+            proj_entries.append((aliases, p, canonical))
+        for sn in (getattr(network_set, "subnets", None) or ()):
+            sn_projs = list(getattr(sn, "projections", None) or ())
+            for p in sn_projs:
+                raw_name = getattr(p, "name", None) or "intra"
+                canonical = f"{sn.name}.{raw_name}"
+                aliases = {canonical}
+                if raw_name == "intra" or len(sn_projs) == 1:
+                    aliases.add(f"{sn.name}.intra")
+                if raw_name != "intra":
+                    aliases.add(str(raw_name))
+                proj_entries.append((aliases, p, canonical))
+
+        param_grid = {}
+        for d, desc in enumerate(sweep_descriptor):
+            vals_col = np.ascontiguousarray(sweep_values[:, d], dtype=np.float32)
+            if desc["type"] == "cfun":
+                pname = str(desc["projection"])
+                pidx = int(desc.get("param_idx", 0))
+                matched = None
+                for aliases, p, canonical in proj_entries:
+                    if pname in aliases or any(
+                        a.endswith("." + pname) for a in aliases
+                    ):
+                        matched = (p, canonical)
+                        break
+                if matched is None:
+                    raise ValueError(f"Projection '{pname}' not found in sweep")
+                proj_obj, canonical = matched
+                if proj_obj.cfun is not None:
+                    cfun_cls = type(proj_obj.cfun).__name__
+                    attr_name = next(
+                        (
+                            aname
+                            for aname, idx in _CPP_CFUN_PARAM_ATTRS.get(cfun_cls, ())
+                            if idx == pidx
+                        ),
+                        None,
+                    )
+                    if attr_name is None:
+                        raise ValueError(
+                            f"Unknown cfun param_idx={pidx} for projection '{pname}' "
+                            f"({cfun_cls})"
+                        )
+                    param_grid[f"{canonical}.{attr_name}"] = vals_col
+            else:
+                param_grid[f"{desc['subnet']}.{desc['param']}"] = vals_col
+
         if width is None:
             width = _nb_sugar.default_width(sweep_values.shape[0], network_set)
         width = int(width)
         cs = int(chunk_size) if chunk_size else 1
-        results, workers, elapsed = self._sweep_impl(
-            network_set, analysis, targets, sweep_values, int(nstep),
-            initial_states, width, None, _time_mod, "cpp-simd",
-            chunk_size=cs, need_tavg=True, need_ctavg=True,
+
+        res = self._sweep_v2(
+            network_set,
+            param_grid,
+            int(nstep),
+            n_workers=None,
+            monitor="tavg",
+            monitor_period=1,
+            bold_period=None,
+            chunk_size=cs,
+            initial_states=initial_states,
+            node_indices=None,
+            width=width,
+            progress=False,
+            features=None,
+            noise_seeds=None,
+            shared_noise=False,
+            rng_mode=None,
+            seed=None,
+            bw=None,
+            retain_traces=True,
         )
-        n_sweeps = sweep_values.shape[0]
+
+        n_sweeps = int(sweep_values.shape[0])
+        subnets = list(network_set.subnets)
+        times = np.asarray(res.times, dtype=np.float64)
         out = []
-        dt0_q = float(np.float32(analysis.dt))
         for tid in range(n_sweeps):
-            gi = tid // width
-            lane = tid % width
-            lo, hi, outs, _, _ = results[gi]
             per_sn = []
-            for i, sn in enumerate(analysis.subnets):
-                arr = np.asarray(outs[2 * i], dtype=np.float32)
-                ct = np.asarray(outs[2 * i + 1], dtype=np.float32)
-                data = arr[:, :, :, lane:lane + 1]
-                ctavg = ct[:, :, :, lane:lane + 1]
-                n_samples = data.shape[0]
-                steps_lo = np.arange(n_samples) * cs + 1
-                steps_hi = np.minimum(np.arange(n_samples) * cs + cs, int(nstep))
-                times = (steps_lo + steps_hi) * 0.5 * dt0_q
-                per_sn.append((times, data, ctavg))
+            for sn in subnets:
+                t_arr = res.tavg[sn.name]
+                c_arr = res.ctavg[sn.name]
+                row_i = min(tid, t_arr.shape[0] - 1)
+                data = np.asarray(t_arr[row_i], dtype=np.float32)
+                ctavg = np.asarray(c_arr[row_i], dtype=np.float32)
+                per_sn.append((times.copy(), data, ctavg))
             out.append(per_sn)
         return out
 

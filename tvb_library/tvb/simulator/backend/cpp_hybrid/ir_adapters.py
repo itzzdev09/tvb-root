@@ -37,6 +37,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence as _AbcSequence
 import copy
+import dataclasses
 import math
 from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -684,15 +685,78 @@ def _lower_obsnoise(
     return spec
 
 
-def _lookup_model_info(model):
-    """Resolve a TVB model instance against the C++ ``ModelRegistry``."""
+@dataclasses.dataclass(frozen=True)
+class _CustomModelInfo:
+    """Model metadata adapter for runtime ``dfungen``-compiled custom models."""
+
+    name: str
+    id: int
+    n_svar: int
+    n_cvar: int
+    n_parm: int
+    parm_names: Tuple[str, ...]
+    derived_size: int = 0
+    n_lc_channels: int = 0
+    custom_kernel: object = None
+
+
+_CUSTOM_DFUN_CACHE: Dict[Tuple[str, int], object] = {}
+
+
+def _lookup_model_info(model, *, allow_custom: bool = False):
+    """Resolve a TVB model instance against ``ir.ModelRegistry`` (or runtime ``dfungen``)."""
     model_name = type(model).__name__
     info = ir.find_model_by_name(model_name)
-    if info is None:
+    if info is not None:
+        return info
+    if not allow_custom:
         raise NotImplementedError(
             f"Model {model_name!r} is not registered in cpp_hybrid ModelRegistry."
         )
-    return info
+    # Lazy import avoids circularity between backend.py and ir_adapters.py.
+    from tvb.simulator.backend.cpp_hybrid.backend import CppHybridBackend
+
+    entry = CppHybridBackend._ensure_generic_dfuns(model)
+    if model_name not in entry.ids:
+        raise NotImplementedError(
+            f"CppHybridBackend does not support {model_name}"
+        )
+    model_id = int(entry.ids[model_name])
+    meta = entry.metadata[model_name]
+    parm_names = CppHybridBackend._packing_parm_names(model, meta)
+    CppHybridBackend._check_dfun_signature(model, meta)
+    n_svar = int(meta["n_svar"])
+    n_cvar = int(meta["n_cvar"])
+    n_parm = len(parm_names)
+    signature = str(meta.get("signature") or "")
+    lib_path = str(entry.lib_path)
+
+    cache_key = (lib_path, model_id)
+    custom_handle = _CUSTOM_DFUN_CACHE.get(cache_key)
+    if custom_handle is None:
+        custom_handle = ir.CustomDfunHandle.load(
+            lib_path,
+            "cph_generic_dfun",
+            model_name,
+            model_id,
+            n_svar,
+            n_cvar,
+            n_parm,
+            signature,
+        )
+        _CUSTOM_DFUN_CACHE[cache_key] = custom_handle
+
+    return _CustomModelInfo(
+        name=model_name,
+        id=model_id,
+        n_svar=n_svar,
+        n_cvar=n_cvar,
+        n_parm=n_parm,
+        parm_names=tuple(str(p) for p in parm_names),
+        derived_size=0,
+        n_lc_channels=0,
+        custom_kernel=custom_handle,
+    )
 
 
 def _pack_model_params(model, n_nodes: int, model_info=None) -> np.ndarray:
@@ -703,7 +767,7 @@ def _pack_model_params(model, n_nodes: int, model_info=None) -> np.ndarray:
     *n_nodes*, and preserves per-node spatial parameter vectors.
     """
     if model_info is None:
-        model_info = _lookup_model_info(model)
+        model_info = _lookup_model_info(model, allow_custom=True)
     names = [str(p) for p in model_info.parm_names]
     n_nodes = int(n_nodes)
     n_parm = len(names)
@@ -4140,26 +4204,30 @@ def _zoh_expand_trace(
     time_axis: int,
     init_obs: Optional[np.ndarray] = None,
     is_point_raw: bool = True,
+    step_offset: int = 0,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Zero-order-hold expand a slow-subnet trace (``K > 1``) onto the master grid."""
     if K <= 1 or nstep <= 0:
         return t_arr, d_arr
     n_emit = int(d_arr.shape[time_axis])
+    so = int(step_offset)
+    base_k = so // K
+    expected_emit = (so + int(nstep)) // K - base_k
     dt0_eff = (
         float(np.float32(dt0))
         if profile == ir.ScientificProfile.HybridLegacy
         else float(dt0)
     )
-    if is_point_raw and n_emit == nstep // K:
+    if is_point_raw and n_emit == expected_emit:
         out_shape = list(d_arr.shape)
         out_shape[time_axis] = int(nstep)
         expanded = np.empty(out_shape, dtype=d_arr.dtype)
-        # 1-based master ticks m = 1..nstep:
-        #   m < K hold initial state (if provided) or first sample
-        #   m >= K hold sample index (m // K) - 1
-        ticks = np.arange(1, nstep + 1, dtype=np.int64)
+        # 1-based master ticks m = step_offset + 1 .. step_offset + nstep:
+        #   (m // K) == base_k hold initial/snapshot state (if provided) or first sample
+        #   (m // K) > base_k hold sample index (m // K) - base_k - 1
+        ticks = np.arange(so + 1, so + int(nstep) + 1, dtype=np.int64)
         if init_obs is not None:
-            pre_mask = ticks < K
+            pre_mask = (ticks // K) == base_k
             n_pre = int(np.sum(pre_mask))
             if n_pre > 0:
                 init_b = np.asarray(init_obs, dtype=d_arr.dtype)
@@ -4173,7 +4241,7 @@ def _zoh_expand_trace(
                         )
                     expanded[:, :n_pre] = init_b[:, np.newaxis, ...]
             if n_pre < nstep and n_emit > 0:
-                src_idx = np.minimum((ticks[n_pre:] // K) - 1, n_emit - 1)
+                src_idx = np.minimum((ticks[n_pre:] // K) - base_k - 1, n_emit - 1)
                 if time_axis == 0:
                     expanded[n_pre:] = d_arr[src_idx]
                 else:
@@ -4185,14 +4253,14 @@ def _zoh_expand_trace(
                     expanded[:, n_pre:] = 0.0
         else:
             if n_emit > 0:
-                src_idx = np.minimum((ticks - 1) // K, n_emit - 1)
+                src_idx = np.clip((ticks // K) - base_k - 1, 0, n_emit - 1)
                 if time_axis == 0:
                     expanded[:] = d_arr[src_idx]
                 else:
                     expanded[:] = d_arr[:, src_idx]
             else:
                 expanded.fill(0.0)
-        t_out = np.arange(1, nstep + 1, dtype=np.float64) * dt0_eff
+        t_out = ticks.astype(np.float64) * dt0_eff
         return t_out, expanded
 
     # Periodic monitors (TemporalAverage / SubSample / AfferentCouplingTemporalAverage):
@@ -4206,11 +4274,11 @@ def _zoh_expand_trace(
         expanded = expanded[tuple(sl)]
     n_out = int(expanded.shape[time_axis])
     if n_out == nstep:
-        t_out = np.arange(1, nstep + 1, dtype=np.float64) * dt0_eff
+        t_out = np.arange(so + 1, so + int(nstep) + 1, dtype=np.float64) * dt0_eff
     elif t_arr.size == n_emit:
         t_out = np.repeat(np.asarray(t_arr, dtype=np.float64), K)[:n_out]
     else:
-        t_out = np.arange(1, n_out + 1, dtype=np.float64) * dt0_eff
+        t_out = np.arange(so + 1, so + n_out + 1, dtype=np.float64) * dt0_eff
     return t_out, np.ascontiguousarray(expanded, dtype=d_arr.dtype)
 
 
@@ -4275,7 +4343,7 @@ def lower_hybrid_network(
     subnet_specs: List[ir.SubnetSpec] = []
     for sn in subnets_in:
         model = sn.model
-        model_info = _lookup_model_info(model)
+        model_info = _lookup_model_info(model, allow_custom=True)
         n_nodes = int(sn.nnodes)
         n_modes = int(getattr(model, "number_of_modes", 1))
 
@@ -4283,6 +4351,8 @@ def lower_hybrid_network(
         sn_spec.name = str(sn.name)
         sn_spec.model_name = model_info.name
         sn_spec.model_id = int(model_info.id)
+        if getattr(model_info, "custom_kernel", None) is not None:
+            sn_spec.custom_kernel = model_info.custom_kernel
         sn_spec.n_nodes = n_nodes
         sn_spec.n_modes = n_modes
         sn_spec.dt = float(sn.scheme.dt)
@@ -4835,6 +4905,15 @@ def classify_sweep_override(model, param_name: str) -> ir.SweepParamClass:
         model_name = model.__name__
     else:
         model_name = type(model).__name__
+    if not isinstance(model, (str, type)) and ir.find_model_by_name(model_name) is None:
+        svd = getattr(model, "state_variable_dfuns", None)
+        if isinstance(svd, dict) and svd:
+            custom_info = _lookup_model_info(model, allow_custom=True)
+            return (
+                ir.SweepParamClass.LanePatchable
+                if str(param_name) in custom_info.parm_names
+                else ir.SweepParamClass.Structural
+            )
     return ir.classify_sweep_param(model_name, str(param_name))
 
 
@@ -4971,8 +5050,8 @@ def lower_sweep_overrides(
             n_sweep = int(arr.shape[0])
         elif int(arr.shape[0]) != n_sweep:
             raise ValueError(
-                f"Sweep parameter {key!r} length ({arr.shape[0]}) does not match "
-                f"expected sweep length ({n_sweep})."
+                f"All sweep parameters must have the same length: {key!r} has "
+                f"length {arr.shape[0]}, expected {n_sweep}."
             )
         parsed_grid.append((str(key), arr))
 
@@ -5013,14 +5092,18 @@ def lower_sweep_overrides(
                 aliases.add(f"{src_name}.intra")
             if raw_name and str(raw_name) != "intra":
                 aliases.add(str(raw_name))
-        proj_lookup.append((pi, p, pspec, aliases))
+        proj_lookup.append((pi, p, pspec, aliases, is_inter))
+
+    proj_lookup_inter_first = [e for e in proj_lookup if e[4]] + [
+        e for e in proj_lookup if not e[4]
+    ]
 
     def _find_projection(proj_key: str):
-        for entry in proj_lookup:
+        for entry in proj_lookup_inter_first:
             if proj_key in entry[3]:
                 return entry
         suffix = "." + proj_key
-        for entry in proj_lookup:
+        for entry in proj_lookup_inter_first:
             if any(a.endswith(suffix) for a in entry[3]):
                 return entry
         return None
@@ -5091,7 +5174,7 @@ def lower_sweep_overrides(
         if "." not in key and key in _NAMED_PARAM_ALIASES:
             alias_attr = _NAMED_PARAM_ALIASES[key]["attr"]
             matched = False
-            for pi, p, pspec, _aliases in proj_lookup:
+            for pi, p, pspec, _aliases, _is_inter in proj_lookup_inter_first:
                 if p.cfun is None:
                     continue
                 cfun_cls = type(p.cfun).__name__
@@ -5124,7 +5207,7 @@ def lower_sweep_overrides(
             proj_key, attr = key.rsplit(".", 1)
             found_proj = _find_projection(proj_key)
             if found_proj is not None:
-                pi, p, pspec, _aliases = found_proj
+                pi, p, pspec, _aliases, _is_inter = found_proj
                 if attr == "scale":
                     overrides.append(
                         ir.SweepOverrideSpec(
@@ -5182,7 +5265,15 @@ def lower_sweep_overrides(
                     )
                 model = subnets_in[si].model
                 model_name = type(model).__name__
-                pclass = ir.classify_sweep_param(model_name, param)
+                if ir.find_model_by_name(model_name) is not None:
+                    pclass = ir.classify_sweep_param(model_name, param)
+                else:
+                    custom_info = _lookup_model_info(model, allow_custom=True)
+                    pclass = (
+                        ir.SweepParamClass.LanePatchable
+                        if param in custom_info.parm_names
+                        else ir.SweepParamClass.Structural
+                    )
                 if pclass == ir.SweepParamClass.Structural:
                     raise ValueError(
                         f"Cannot sweep structural parameter {model_name}.{param!r} "
@@ -5217,7 +5308,7 @@ def lower_sweep_overrides(
         sn = subnets_in[si]
         model = sn.model
         model_name = type(model).__name__
-        model_info = _lookup_model_info(model)
+        model_info = _lookup_model_info(model, allow_custom=True)
         parm_names = [str(p) for p in model_info.parm_names]
         parm_to_idx = {p: idx for idx, p in enumerate(parm_names)}
         emitted_param_keys = set()
@@ -5619,21 +5710,130 @@ def run_ir_sweep_result(
                 k: list(v) if v is not None else []
                 for k, v in eff_subnet_monitors.items()
             }
-        for sn in subnets_in:
-            sn_list = eff_subnet_monitors.setdefault(sn.name, [])
-            ta_period = None
-            for existing_m in sn_list:
-                if isinstance(existing_m, tvb_mon.TemporalAverage) and not isinstance(
-                    existing_m, tvb_mon.AfferentCouplingTemporalAverage
-                ):
-                    ta_period = float(existing_m.period)
+
+        # On multi-dt networks, v1 accumulates afferent coupling on every master
+        # tick dt0 (even on slow-subnet off-ticks, e.g. for master-grid stimuli).
+        # Use a single Global afferent monitor (cadence_K == 1) whenever global
+        # gather layout is valid, then slice back per subnet.
+        can_global_ctavg = False
+        if not same_dt and len(subnets_in) > 1:
+            same_cvar_cnt = (
+                len({len(np.atleast_1d(sn.model.cvar)) for sn in subnets_in}) == 1
+            )
+            if same_cvar_cnt:
+                n_idx_raw = [getattr(sn, "node_indices", None) for sn in subnets_in]
+                if all(idx is None for idx in n_idx_raw):
+                    can_global_ctavg = True
+                elif all(idx is not None for idx in n_idx_raw):
+                    total_n = sum(int(sn.nnodes) for sn in subnets_in)
+                    flat_idx = np.concatenate(
+                        [np.asarray(idx, dtype=np.int64).ravel() for idx in n_idx_raw]
+                    )
+                    if (
+                        flat_idx.size == total_n
+                        and np.array_equal(np.sort(flat_idx), np.arange(total_n))
+                    ):
+                        can_global_ctavg = True
+
+        if can_global_ctavg:
+            fast_ta_period = None
+            for sn in subnets_in:
+                if abs(float(sn.scheme.dt) - dt0) <= 1e-12 * max(1.0, dt0):
+                    for existing_m in eff_subnet_monitors.get(sn.name, ()):
+                        if isinstance(existing_m, tvb_mon.TemporalAverage) and not isinstance(
+                            existing_m, tvb_mon.AfferentCouplingTemporalAverage
+                        ):
+                            fast_ta_period = float(existing_m.period)
+                            break
                     break
-            if ta_period is not None and ta_period > float(sn.scheme.dt) * (1.0 + 1e-6):
-                c_mon = tvb_mon.AfferentCouplingTemporalAverage(period=ta_period)
+            if fast_ta_period is not None and fast_ta_period > dt0 * (1.0 + 1e-6):
+                c_mon = tvb_mon.AfferentCouplingTemporalAverage(period=fast_ta_period)
             else:
                 c_mon = tvb_mon.AfferentCoupling()
             auto_ctavg_mon_ids.add(id(c_mon))
-            sn_list.append(c_mon)
+            eff_monitors = list(eff_monitors or ()) + [c_mon]
+        else:
+            for sn in subnets_in:
+                sn_list = eff_subnet_monitors.setdefault(sn.name, [])
+                ta_period = None
+                for existing_m in sn_list:
+                    if isinstance(existing_m, tvb_mon.TemporalAverage) and not isinstance(
+                        existing_m, tvb_mon.AfferentCouplingTemporalAverage
+                    ):
+                        ta_period = float(existing_m.period)
+                        break
+                if ta_period is not None and ta_period > float(sn.scheme.dt) * (1.0 + 1e-6):
+                    c_mon = tvb_mon.AfferentCouplingTemporalAverage(period=ta_period)
+                else:
+                    c_mon = tvb_mon.AfferentCoupling()
+                auto_ctavg_mon_ids.add(id(c_mon))
+                sn_list.append(c_mon)
+
+    # Under HybridLegacy, sweep monitors use legacy float32(dt) midpoint timestamps
+    # and flush partial tail chunks on TemporalAverage / AfferentCouplingTemporalAverage
+    # so (nstep + chunk_size - 1) // chunk_size chunks emit cleanly matching v1.
+    if prof_enum == ir.ScientificProfile.HybridLegacy:
+        _legacy_sweep_mon_types = (
+            tvb_mon.Raw,
+            tvb_mon.SubSample,
+            tvb_mon.TemporalAverage,
+            tvb_mon.AfferentCoupling,
+            tvb_mon.AfferentCouplingTemporalAverage,
+        )
+        _tail_flush_kinds = (
+            ir.MonitorKind.TemporalAverage,
+            ir.MonitorKind.AfferentCouplingTemporalAverage,
+        )
+
+        def _lower_hybrid_legacy_sweep_mon(mon_obj, *, scope, si_idx, dt_fb, sn_hint):
+            if isinstance(mon_obj, ir.MonitorSpec) or not isinstance(
+                mon_obj, _legacy_sweep_mon_types
+            ):
+                return mon_obj
+            was_ac = id(mon_obj) in auto_ctavg_mon_ids
+            spec = _lower_monitor(
+                mon_obj,
+                profile=prof_enum,
+                scope=scope,
+                subnet_idx=si_idx,
+                mode_reduction=ir.ModeReduction.Sum,
+                dt_fallback=dt_fb,
+                rng_mode=rng_mode,
+                subnet_hint=sn_hint,
+            )
+            spec.hybrid_legacy_timestamps = True
+            if spec.kind in _tail_flush_kinds:
+                spec.flush_partial_tail = True
+            if was_ac:
+                auto_ctavg_mon_ids.add(id(spec))
+            return spec
+
+        if eff_monitors is not None:
+            default_sn_hint = subnets_in[0] if len(subnets_in) == 1 else None
+            eff_monitors = [
+                _lower_hybrid_legacy_sweep_mon(
+                    m,
+                    scope=ir.MonitorScope.Global,
+                    si_idx=0,
+                    dt_fb=dt0,
+                    sn_hint=default_sn_hint,
+                )
+                for m in eff_monitors
+            ]
+        if eff_subnet_monitors is not None:
+            eff_subnet_monitors = {
+                sname: [
+                    _lower_hybrid_legacy_sweep_mon(
+                        m,
+                        scope=ir.MonitorScope.Local,
+                        si_idx=subnet_index[sname],
+                        dt_fb=float(subnets_in[subnet_index[sname]].scheme.dt),
+                        sn_hint=subnets_in[subnet_index[sname]],
+                    )
+                    for m in (mlist or ())
+                ]
+                for sname, mlist in eff_subnet_monitors.items()
+            }
 
     # Build tagged monitor inventory in exact lower_hybrid_network order BEFORE execution
     # so we can select feature_monitor_indices for ALL subnets and compute per-subnet dt_samp.
@@ -5645,12 +5845,13 @@ def run_ir_sweep_result(
             tagged_mons.append((None, True, si, False))
     else:
         for mon in (eff_monitors or ()):
+            is_ac = id(mon) in auto_ctavg_mon_ids
             if isinstance(mon, ir.MonitorSpec):
                 tagged_mons.append(
-                    (mon, mon.scope == ir.MonitorScope.Local, int(mon.subnet_idx), False)
+                    (mon, mon.scope == ir.MonitorScope.Local, int(mon.subnet_idx), is_ac)
                 )
             else:
-                tagged_mons.append((mon, False, 0, False))
+                tagged_mons.append((mon, False, 0, is_ac))
         if eff_subnet_monitors is not None:
             for sname, mon_list in eff_subnet_monitors.items():
                 si = subnet_index[sname]
@@ -5862,7 +6063,7 @@ def run_ir_sweep_result(
     def _get_sn_init_obs(si: int, mon_obj) -> np.ndarray:
         if si not in sn_init_states_cache:
             sn_obj = subnets_in[si]
-            m_info = _lookup_model_info(sn_obj.model)
+            m_info = _lookup_model_info(sn_obj.model, allow_custom=True)
             shape = (
                 int(m_info.n_svar),
                 int(sn_obj.nnodes),
@@ -5945,7 +6146,18 @@ def run_ir_sweep_result(
                 K_j = max(1, int(round(float(subnets_in[si].scheme.dt) / dt0)))
                 if K_j > 1:
                     is_pt = _is_point_raw_mon(mon)
-                    is_state_raw = is_pt and not is_ac and not (
+                    sn_dt_j = float(subnets_in[si].scheme.dt)
+                    is_unit_tavg = (
+                        isinstance(mon, ir.MonitorSpec)
+                        and mon.kind == ir.MonitorKind.TemporalAverage
+                        and float(mon.period) <= sn_dt_j * (1.0 + 1e-6)
+                    ) or (
+                        isinstance(mon, tvb_mon.TemporalAverage)
+                        and not isinstance(mon, tvb_mon.AfferentCouplingTemporalAverage)
+                        and float(mon.period) <= sn_dt_j * (1.0 + 1e-6)
+                    )
+                    is_pt_eff = is_pt or is_unit_tavg
+                    is_state_raw = is_pt_eff and not is_ac and not (
                         isinstance(mon, tvb_mon.AfferentCoupling)
                         or (
                             isinstance(mon, ir.MonitorSpec)
@@ -5962,12 +6174,31 @@ def run_ir_sweep_result(
                         profile=prof_enum,
                         time_axis=1,
                         init_obs=init_obs,
-                        is_point_raw=is_pt,
+                        is_point_raw=is_pt_eff,
                     )
 
             if is_ac:
                 if eff_retain_traces:
-                    ctavg[subnets_in[si].name] = d_np
+                    if is_local:
+                        ctavg[subnets_in[si].name] = d_np
+                    else:
+                        if all(
+                            getattr(sn, "node_indices", None) is not None
+                            for sn in subnets_in
+                        ):
+                            for sn in subnets_in:
+                                idx_arr = np.asarray(sn.node_indices, dtype=np.intp).ravel()
+                                ctavg[sn.name] = np.ascontiguousarray(
+                                    d_np[:, :, :, idx_arr, :]
+                                )
+                        else:
+                            off = 0
+                            for sn in subnets_in:
+                                nn = int(sn.nnodes)
+                                ctavg[sn.name] = np.ascontiguousarray(
+                                    d_np[:, :, :, off : off + nn, :]
+                                )
+                                off += nn
                 continue
 
             if times is None:
@@ -5981,13 +6212,18 @@ def run_ir_sweep_result(
                 bold_out[key] = d_np
             elif is_local:
                 sname = subnets_in[si].name
-                tavg[sname] = d_np
                 if is_raw:
                     raw_out = raw_out or {}
                     raw_out[sname] = d_np
+                    if sname not in tavg:
+                        tavg[sname] = d_np
+                else:
+                    tavg[sname] = d_np
             else:
                 global_trace = d_np
-                if len(subnets_in) == 1:
+                if len(subnets_in) == 1 and (
+                    not is_raw or subnets_in[0].name not in tavg
+                ):
                     tavg[subnets_in[0].name] = d_np
                 if is_raw:
                     raw_out = raw_out or {}

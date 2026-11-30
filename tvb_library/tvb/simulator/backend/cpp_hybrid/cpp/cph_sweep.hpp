@@ -597,9 +597,8 @@ inline int precompute_monitor_schedule(const CompiledMonitor &cm, int n_steps,
   if (n_steps <= 0) return 0;
   const uint64_t total_m_steps =
       static_cast<uint64_t>(n_steps) / static_cast<uint64_t>(cm.cadence_K);
-  const int n_emit =
+  const int n_full_emit =
       static_cast<int>(total_m_steps / static_cast<uint64_t>(cm.istep));
-  times_out.resize(static_cast<size_t>(n_emit));
 
   const bool is_point =
       (cm.kind == MonitorKind::Raw || cm.kind == MonitorKind::SubSample ||
@@ -609,10 +608,24 @@ inline int precompute_monitor_schedule(const CompiledMonitor &cm, int n_steps,
          cm.kind == MonitorKind::SpatialAverage ||
          cm.kind == MonitorKind::AfferentCouplingTemporalAverage) &&
         cm.sample_mode == SampleMode::Point));
+  const bool is_window_avg =
+      (cm.kind == MonitorKind::TemporalAverage ||
+       cm.kind == MonitorKind::GlobalAverage ||
+       cm.kind == MonitorKind::SpatialAverage ||
+       cm.kind == MonitorKind::AfferentCouplingTemporalAverage) &&
+      cm.sample_mode == SampleMode::WindowAverage;
   const bool is_bold = detail::is_bold_monitor(cm.kind);
   const bool is_bw = (cm.kind == MonitorKind::BalloonWindkessel);
 
-  for (int e = 0; e < n_emit; ++e) {
+  const uint64_t tail_rem =
+      (is_window_avg && cm.flush_partial_tail)
+          ? (total_m_steps % static_cast<uint64_t>(cm.istep))
+          : 0u;
+  const bool has_partial_tail = (tail_rem > 0u);
+  const int n_emit = n_full_emit + (has_partial_tail ? 1 : 0);
+  times_out.resize(static_cast<size_t>(n_emit));
+
+  for (int e = 0; e < n_full_emit; ++e) {
     const uint64_t ms =
         static_cast<uint64_t>(e + 1) * static_cast<uint64_t>(cm.istep);
     if (is_point) {
@@ -632,6 +645,17 @@ inline int precompute_monitor_schedule(const CompiledMonitor &cm, int n_steps,
       times_out[static_cast<size_t>(e)] =
           mon_detail::window_midpoint_timestamp(cm, ms);
     }
+  }
+  if (has_partial_tail) {
+    const double dt_eff =
+        cm.hybrid_legacy_timestamps
+            ? static_cast<double>(static_cast<float>(cm.clock_dt))
+            : cm.clock_dt;
+    times_out[static_cast<size_t>(n_full_emit)] =
+        (static_cast<double>(total_m_steps) -
+         0.5 * static_cast<double>(tail_rem - 1u)) *
+            dt_eff +
+        cm.t0_offset;
   }
   return n_emit;
 }
@@ -925,6 +949,8 @@ class SweepWorkerState {
       ++t_abs;
       ++stim_step;
     }
+
+    finalize_monitors(base_row, active_lanes, result);
 
     if (!pre_.unique_feature_names.empty()) {
       finalize_group_features(base_row, active_lanes, result);
@@ -1550,6 +1576,20 @@ class SweepWorkerState {
     const int n_lc = sn.has_local_coupling ? sn.n_lc_channels : 0;
     const float *p_ptr = sw.p.empty() ? nullptr : sw.p.data();
     const float *c_ptr = sw.c.empty() ? nullptr : sw.c.data();
+    if (sn.custom_kernel != nullptr && sn.custom_kernel->fn != nullptr) {
+      const cph::cph_generic_fn_t fn = sn.custom_kernel->fn;
+      for (int j = 0; j < sn.n_nodes; ++j) {
+        for (int m = 0; m < sn.n_modes; ++m) {
+          if (!fn(sn.model_id, dx_out, x_in, j, m, sn.n_nodes, sn.n_modes,
+                  c_ptr, p_ptr, sn.n_parm, W)) {
+            throw std::runtime_error(
+                "SweepWorkerState::eval_dfun: custom kernel rejected model_id " +
+                std::to_string(sn.model_id));
+          }
+        }
+      }
+      return;
+    }
     const int handled = cph::eval_dfun_with_isa<W>(
         exec_isa_, sn.model_id, sn.n_nodes, sn.n_modes, sn.n_parm, sn.n_svar,
         sn.n_cvar, x_in, c_ptr, p_ptr, derived, lc, n_lc, dx_out);
@@ -3000,6 +3040,80 @@ class SweepWorkerState {
     }
   }
 
+  void finalize_monitors(size_t base_row, int active_lanes,
+                         SweepResult &result) {
+    if (plan_.monitors.empty()) return;
+    const bool have_features = !pre_.unique_feature_names.empty();
+    for (size_t mi = 0; mi < plan_.monitors.size(); ++mi) {
+      const CompiledMonitor &cm = plan_.monitors[mi];
+      if (!cm.flush_partial_tail) continue;
+
+      const auto &fslots = pre_.mon_to_feat_slots[mi];
+      const bool is_feat_mon = have_features && !fslots.empty();
+      const size_t sample_elems = static_cast<size_t>(cm.n_voi) *
+                                  static_cast<size_t>(cm.n_space) *
+                                  static_cast<size_t>(cm.n_out_modes);
+      const size_t n_emit = static_cast<size_t>(pre_.mon_n_emit[mi]);
+      const size_t e_idx = static_cast<size_t>(emit_cursors_[mi]);
+      bool emitted_any = false;
+
+      for (int l = 0; l < active_lanes; ++l) {
+        tmp_drain_.times.clear();
+        tmp_drain_.data.clear();
+        tmp_drain_.n_emit = 0;
+        finalize_monitor_engine(mon_engines_[mi][static_cast<size_t>(l)], cm,
+                                tmp_drain_);
+        if (tmp_drain_.n_emit > 0) {
+          emitted_any = true;
+          if (cfg_.retain_traces && sample_elems > 0u) {
+            const size_t row = base_row + static_cast<size_t>(l);
+            float *dst = result.monitor_outputs[mi].data.data() +
+                         (row * n_emit + e_idx) * sample_elems;
+            std::memcpy(dst, tmp_drain_.data.data(),
+                        sample_elems * sizeof(float));
+          }
+          if (is_feat_mon && sample_elems > 0u) {
+            for (size_t slot : fslots) {
+              if (pre_.needs_tier2 && !cfg_.retain_traces) {
+                float *lane_base =
+                    worker_ts_bufs_[slot].data() +
+                    static_cast<size_t>(l) * sample_elems * n_emit;
+                for (size_t s_idx = 0; s_idx < sample_elems; ++s_idx) {
+                  lane_base[s_idx * n_emit + e_idx] = tmp_drain_.data[s_idx];
+                }
+              } else if (!pre_.needs_tier2) {
+                for (size_t s_idx = 0; s_idx < sample_elems; ++s_idx) {
+                  online_obs_rows_[slot][s_idx * static_cast<size_t>(W) +
+                                         static_cast<size_t>(l)] =
+                      tmp_drain_.data[s_idx];
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (emitted_any) {
+        if (is_feat_mon && !pre_.needs_tier2) {
+          for (size_t slot : fslots) {
+            if (active_lanes < W && sample_elems > 0u) {
+              for (size_t s_idx = 0; s_idx < sample_elems; ++s_idx) {
+                const float v0 =
+                    online_obs_rows_[slot][s_idx * static_cast<size_t>(W)];
+                for (int l = active_lanes; l < W; ++l) {
+                  online_obs_rows_[slot][s_idx * static_cast<size_t>(W) +
+                                         static_cast<size_t>(l)] = v0;
+                }
+              }
+            }
+            online_accums_[slot].update(online_obs_rows_[slot].data());
+          }
+        }
+        emit_cursors_[mi] += 1;
+      }
+    }
+  }
+
   void finalize_group_features_for_slot(size_t slot, size_t base_row,
                                         int active_lanes,
                                         SweepResult &result) {
@@ -4033,7 +4147,7 @@ class SweepRunner {
         pre_.subnet_has_derived[s] = 1u;
       } else if (sn.derived_size > 0) {
         pre_.subnet_derived_size[s] = sn.derived_size;
-      } else {
+      } else if (sn.custom_kernel == nullptr) {
         const ModelInfo *mi = reg.find_by_id(sn.model_id);
         if (mi != nullptr && mi->derived_size > 0) {
           pre_.subnet_derived_size[s] = mi->derived_size;

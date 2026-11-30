@@ -1107,6 +1107,12 @@ class IrRunner {
     BusyGuard guard(busy_);
     require_not_terminal_error("run");
     advance_unlocked(n_steps, nullptr);
+    for (size_t mi = 0; mi < mon_engines_.size(); ++mi) {
+      const CompiledMonitor &cm = plan_->monitors[mi];
+      if (cm.flush_partial_tail) {
+        finalize_monitor_engine(mon_engines_[mi], cm, mon_outputs_[mi]);
+      }
+    }
     return drain_unlocked();
   }
 
@@ -1315,6 +1321,116 @@ class IrRunner {
     }
     mon_engines_ = std::move(loaded_mons);
     mon_outputs_ = std::move(loaded_outputs);
+    for (auto &cvec : coupling_) std::fill(cvec.begin(), cvec.end(), 0.0f);
+    for (auto &cvec : pre_step_coupling_) std::fill(cvec.begin(), cvec.end(), 0.0f);
+    for (auto &cvec : post_coupling_) std::fill(cvec.begin(), cvec.end(), 0.0f);
+    terminal_error_ = false;
+  }
+
+  // Validates and restores all neural state from `ckpt` WITHOUT requiring
+  // `ckpt.plan_hash == plan_->plan_hash`, then resets all current monitor
+  // engines cleanly (re-aligning each monitor's `m_step` to `t_abs / cadence_K`
+  // and clearing monitor output buffers).
+  void restore_neural(const IrCheckpoint &ckpt) {
+    BusyGuard guard(busy_);
+    if (ckpt.format_version != IrCheckpoint::kFormatVersion) {
+      throw std::invalid_argument(
+          "IrRunner::restore_neural: unsupported format_version");
+    }
+    if (ckpt.ir_version != net_->ir_version) {
+      throw std::invalid_argument(
+          "IrRunner::restore_neural: ir_version mismatch");
+    }
+    if (ckpt.network_hash != net_->network_hash) {
+      throw std::invalid_argument(
+          "IrRunner::restore_neural: network_hash mismatch");
+    }
+    if (ckpt.subnet_kernel_fingerprints != net_->subnet_kernel_fingerprints) {
+      throw std::invalid_argument(
+          "IrRunner::restore_neural: subnet_kernel_fingerprints mismatch");
+    }
+    const size_t n_sn = net_->subnets.size();
+    if (ckpt.states.size() != n_sn || ckpt.hist_rings.size() != n_sn ||
+        ckpt.subnet_steps.size() != n_sn ||
+        ckpt.subnet_noises.size() != n_sn) {
+      throw std::invalid_argument(
+          "IrRunner::restore_neural: subnet count mismatch");
+    }
+    for (size_t s = 0; s < n_sn; ++s) {
+      const CompiledSubnet &sn = net_->subnets[s];
+      const uint64_t expected_sub_step =
+          ckpt.t_abs / static_cast<uint64_t>(sn.K);
+      if (ckpt.subnet_steps[s] != expected_sub_step) {
+        throw std::invalid_argument(
+            "IrRunner::restore_neural: subnet_step inconsistent with t_abs and cadence K");
+      }
+      if (ckpt.states[s].size() != states_[s].size()) {
+        throw std::invalid_argument(
+            "IrRunner::restore_neural: state size mismatch");
+      }
+      if (ckpt.hist_rings[s].size() != hist_rings_[s].size()) {
+        throw std::invalid_argument(
+            "IrRunner::restore_neural: hist_ring size mismatch");
+      }
+      const auto &snz = ckpt.subnet_noises[s];
+      if (snz.has_noise_rt != noise_rt_[s].active) {
+        throw std::invalid_argument(
+            "IrRunner::restore_neural: subnet noise runtime flag mismatch");
+      }
+      if (snz.has_noise_rt) {
+        if (!detail::is_valid_mt_state(snz.mt_state)) {
+          throw std::invalid_argument(
+              "IrRunner::restore_neural: invalid subnet NumPyMT19937State");
+        }
+        if (snz.ou_eta.size() != noise_rt_[s].ou_eta.size()) {
+          throw std::invalid_argument(
+              "IrRunner::restore_neural: subnet ou_eta size mismatch");
+        }
+        for (double e : snz.ou_eta) {
+          if (!std::isfinite(e)) {
+            throw std::invalid_argument(
+                "IrRunner::restore_neural: nonfinite subnet ou_eta");
+          }
+        }
+      }
+    }
+
+    // Stage all allocations before mutating any member (atomic commit).
+    auto next_states = ckpt.states;
+    auto next_hist_rings = ckpt.hist_rings;
+    auto next_subnet_steps = ckpt.subnet_steps;
+    std::vector<std::vector<double>> next_ou_etas(n_sn);
+    for (size_t s = 0; s < n_sn; ++s) {
+      if (noise_rt_[s].active) {
+        next_ou_etas[s] = ckpt.subnet_noises[s].ou_eta;
+      }
+    }
+    const size_t n_mon = plan_->monitors.size();
+    std::vector<MonitorEngine> next_mons(n_mon);
+    std::vector<DrainOutput> next_outputs(n_mon);
+    for (size_t m = 0; m < n_mon; ++m) {
+      const CompiledMonitor &cm = plan_->monitors[m];
+      const uint64_t init_step =
+          ckpt.t_abs / static_cast<uint64_t>(cm.cadence_K);
+      reset_monitor_engine(next_mons[m], cm, init_step);
+      next_outputs[m] = init_drain_output(cm);
+    }
+
+    // All validation and allocations passed; commit non-throwingly.
+    t_abs_ = ckpt.t_abs;
+    stim_step_ = ckpt.stim_step;
+    states_ = std::move(next_states);
+    hist_rings_ = std::move(next_hist_rings);
+    subnet_steps_ = std::move(next_subnet_steps);
+    for (size_t s = 0; s < n_sn; ++s) {
+      if (noise_rt_[s].active) {
+        noise_rt_[s].mt.set_state(ckpt.subnet_noises[s].mt_state);
+        noise_rt_[s].ou_eta = std::move(next_ou_etas[s]);
+        noise_rt_[s].dirty = true;
+      }
+    }
+    mon_engines_ = std::move(next_mons);
+    mon_outputs_ = std::move(next_outputs);
     for (auto &cvec : coupling_) std::fill(cvec.begin(), cvec.end(), 0.0f);
     for (auto &cvec : pre_step_coupling_) std::fill(cvec.begin(), cvec.end(), 0.0f);
     for (auto &cvec : post_coupling_) std::fill(cvec.begin(), cvec.end(), 0.0f);
@@ -1725,6 +1841,20 @@ class IrRunner {
     const int n_lc = sn.has_local_coupling ? sn.n_lc_channels : 0;
     const float *c_ptr = coupling_[s].empty() ? nullptr : coupling_[s].data();
     const float *p_ptr = sn.params.empty() ? nullptr : sn.params.data();
+    if (sn.custom_kernel != nullptr && sn.custom_kernel->fn != nullptr) {
+      const cph::cph_generic_fn_t fn = sn.custom_kernel->fn;
+      for (int j = 0; j < sn.n_nodes; ++j) {
+        for (int m = 0; m < sn.n_modes; ++m) {
+          if (!fn(sn.model_id, dx_out, x_in, j, m, sn.n_nodes, sn.n_modes,
+                  c_ptr, p_ptr, sn.n_parm, 1)) {
+            throw std::runtime_error(
+                "IrRunner::eval_dfun: custom kernel rejected model_id " +
+                std::to_string(sn.model_id));
+          }
+        }
+      }
+      return;
+    }
     const int handled = cph::eval_dfun_with_isa<1>(
         exec_isa_, sn.model_id, sn.n_nodes, sn.n_modes, sn.n_parm, sn.n_svar,
         sn.n_cvar, x_in, c_ptr, p_ptr, derived, lc, n_lc, dx_out);

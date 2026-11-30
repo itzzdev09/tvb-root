@@ -314,6 +314,7 @@ struct CompiledSubnet {
   std::vector<uint8_t> state_variable_mask;  // length n_svar; 1 = integrated, 0 = non-integrated
   int n_int_svar = 0;
   bool all_svars_integrated = true;
+  std::shared_ptr<const CustomDfunDescriptor> custom_kernel;
 };
 
 struct CompiledProjection {
@@ -399,43 +400,87 @@ inline std::shared_ptr<const CompiledNetwork> compile_network(
     }
 
     const ModelInfo *mi = nullptr;
-    if (in.model_id >= 0) {
-      mi = reg.find_by_id(in.model_id);
-      if (mi == nullptr) {
-        throw std::invalid_argument("compile_network: unknown model_id " +
-                                    std::to_string(in.model_id));
+    if (in.custom_kernel != nullptr) {
+      const CustomDfunDescriptor &ck = *in.custom_kernel;
+      if (ck.fn == nullptr) {
+        throw std::invalid_argument(
+            "compile_network: custom_kernel has null function pointer");
       }
-      if (!in.model_name.empty() && mi->name != in.model_name) {
-        throw std::invalid_argument("compile_network: model_id and model_name mismatch");
+      if (ck.model_id < 100) {
+        throw std::invalid_argument(
+            "compile_network: custom_kernel model_id must be >= 100");
       }
-    } else if (!in.model_name.empty()) {
-      mi = reg.find_by_name(in.model_name);
-      if (mi == nullptr) {
-        throw std::invalid_argument("compile_network: unknown model_name '" +
-                                    in.model_name + "'");
+      if (ck.n_svar < 1 || ck.n_svar > 64) {
+        throw std::invalid_argument(
+            "compile_network: custom_kernel n_svar must be in [1, 64]");
       }
+      if (ck.n_cvar < 0 || ck.n_cvar > ck.n_svar) {
+        throw std::invalid_argument(
+            "compile_network: custom_kernel n_cvar must be in [0, n_svar]");
+      }
+      if (ck.n_parm < 0) {
+        throw std::invalid_argument(
+            "compile_network: custom_kernel n_parm must be >= 0");
+      }
+      if (in.model_id >= 0 && in.model_id != ck.model_id) {
+        throw std::invalid_argument(
+            "compile_network: subnet model_id mismatches custom_kernel.model_id");
+      }
+      if (!in.model_name.empty() && !ck.model_name.empty() &&
+          in.model_name != ck.model_name) {
+        throw std::invalid_argument(
+            "compile_network: subnet model_name mismatches custom_kernel.model_name");
+      }
+
+      net->subnet_kernel_fingerprints[s] = ck.fingerprint;
+      out.custom_kernel = in.custom_kernel;
+      out.name = in.name;
+      out.model_name = !ck.model_name.empty() ? ck.model_name : in.model_name;
+      out.model_id = ck.model_id;
+      out.n_svar = ck.n_svar;
+      out.n_cvar = ck.n_cvar;
+      out.n_parm = ck.n_parm;
+      out.n_lc_channels = 0;
     } else {
-      throw std::invalid_argument(
-          "compile_network: subnet must specify model_id or model_name");
-    }
+      if (in.model_id >= 0) {
+        mi = reg.find_by_id(in.model_id);
+        if (mi == nullptr) {
+          throw std::invalid_argument("compile_network: unknown model_id " +
+                                      std::to_string(in.model_id));
+        }
+        if (!in.model_name.empty() && mi->name != in.model_name) {
+          throw std::invalid_argument(
+              "compile_network: model_id and model_name mismatch");
+        }
+      } else if (!in.model_name.empty()) {
+        mi = reg.find_by_name(in.model_name);
+        if (mi == nullptr) {
+          throw std::invalid_argument("compile_network: unknown model_name '" +
+                                      in.model_name + "'");
+        }
+      } else {
+        throw std::invalid_argument(
+            "compile_network: subnet must specify model_id, model_name, or custom_kernel");
+      }
 
-    {
-      detail::Fnv1a64 kfp;
-      kfp.update_i32(mi->id);
-      kfp.update_str(mi->name);
-      kfp.update_str(!mi->kernel_def_fingerprint.empty()
-                         ? mi->kernel_def_fingerprint
-                         : mi->signature);
-      net->subnet_kernel_fingerprints[s] = kfp.digest();
-    }
+      {
+        detail::Fnv1a64 kfp;
+        kfp.update_i32(mi->id);
+        kfp.update_str(mi->name);
+        kfp.update_str(!mi->kernel_def_fingerprint.empty()
+                           ? mi->kernel_def_fingerprint
+                           : mi->signature);
+        net->subnet_kernel_fingerprints[s] = kfp.digest();
+      }
 
-    out.name = in.name;
-    out.model_name = mi->name;
-    out.model_id = mi->id;
-    out.n_svar = mi->n_svar;
-    out.n_cvar = mi->n_cvar;
-    out.n_parm = mi->n_parm;
-    out.n_lc_channels = mi->n_lc_channels;
+      out.name = in.name;
+      out.model_name = mi->name;
+      out.model_id = mi->id;
+      out.n_svar = mi->n_svar;
+      out.n_cvar = mi->n_cvar;
+      out.n_parm = mi->n_parm;
+      out.n_lc_channels = mi->n_lc_channels;
+    }
     out.n_nodes = in.n_nodes;
     out.n_modes = in.n_modes;
     out.dt = in.dt;
@@ -488,7 +533,7 @@ inline std::shared_ptr<const CompiledNetwork> compile_network(
 
     // Validate optional packed runtime derived_data (with dynamic n_modes sizing
     // for ReducedSet* models).
-    int expected_derived_size = mi->derived_size;
+    int expected_derived_size = (mi != nullptr) ? mi->derived_size : 0;
     const bool is_rs_fhn = (out.model_name == "ReducedSetFitzHughNagumo");
     const bool is_rs_hr = (out.model_name == "ReducedSetHindmarshRose");
     if (is_rs_fhn || is_rs_hr) {
@@ -531,7 +576,7 @@ inline std::shared_ptr<const CompiledNetwork> compile_network(
     // Hopfield(dynamic=True) uses two coupling slots (c_0, c_1); ensure
     // coupling_ is sized for both when dynamic > 0.5 or a projection targets
     // slot 1 / PreSigmoidalClassicDynamic.
-    if (out.model_name == "Hopfield" && out.n_cvar < 2) {
+    if (mi != nullptr && out.model_name == "Hopfield" && out.n_cvar < 2) {
       bool need_two_cvars = false;
       for (size_t k = 0; k < mi->parm_names.size(); ++k) {
         if (mi->parm_names[k] == "dynamic") {
@@ -1328,6 +1373,7 @@ inline std::shared_ptr<const CompiledNetwork> compile_network(
   for (size_t s = 0; s < net->subnets.size(); ++s) {
     const CompiledSubnet &sn = net->subnets[s];
     h.update_u64(net->subnet_kernel_fingerprints[s]);
+    h.update_u32(sn.custom_kernel ? 1u : 0u);
     h.update_str(sn.name);
     h.update_str(sn.model_name);
     h.update_i32(sn.model_id);

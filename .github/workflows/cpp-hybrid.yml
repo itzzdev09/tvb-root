@@ -392,7 +392,7 @@ jobs:
               else:
                   env["TVB_CPP_FORCE_ISA"] = force
               out = subprocess.check_output([py, "-c", probe_code], env=env, text=True).strip()
-              res = json.loads(out)
+              res = json.loads(out.splitlines()[-1])
               return (
                   res["isa"],
                   float(res["dot"]),

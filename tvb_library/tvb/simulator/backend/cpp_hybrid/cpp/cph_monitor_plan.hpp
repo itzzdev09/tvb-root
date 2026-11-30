@@ -145,6 +145,7 @@ struct CompiledMonitor {
   bool post_step = true;
   bool classic_truncate_period = false;
   bool hybrid_legacy_timestamps = false;
+  bool flush_partial_tail = false;
 
   // Projection / EEG / MEG / iEEG payload (sanitized: non-finite & unusable zeroed)
   int n_sensors = 0;
@@ -326,6 +327,7 @@ inline std::shared_ptr<const MonitorPlan> plan_monitors(
     cm.post_step = ms.post_step;
     cm.classic_truncate_period = ms.classic_truncate_period;
     cm.hybrid_legacy_timestamps = ms.hybrid_legacy_timestamps;
+    cm.flush_partial_tail = ms.flush_partial_tail;
 
     if (ms.scope == MonitorScope::Local) {
       if (ms.subnet_idx < 0 || ms.subnet_idx >= n_sn) {
@@ -806,6 +808,7 @@ inline std::shared_ptr<const MonitorPlan> plan_monitors(
     h.update_u32(cm.post_step ? 1u : 0u);
     h.update_u32(cm.classic_truncate_period ? 1u : 0u);
     h.update_u32(cm.hybrid_legacy_timestamps ? 1u : 0u);
+    h.update_u32(cm.flush_partial_tail ? 1u : 0u);
 
     h.update_i32(cm.n_sensors);
     h.update_u64(static_cast<uint64_t>(cm.gain.size()));

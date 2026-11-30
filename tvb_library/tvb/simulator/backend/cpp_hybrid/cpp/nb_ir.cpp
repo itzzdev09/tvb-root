@@ -1006,6 +1006,19 @@ void bind_ir_module(nb::module_ &parent) {
             sm.region_mapping = to_i32_vec(v);
           });
 
+  nb::class_<CustomDfunHandle>(m, "CustomDfunHandle")
+      .def_static("load", &CustomDfunHandle::load, nb::arg("lib_path"),
+                  nb::arg("symbol_name"), nb::arg("model_name"),
+                  nb::arg("model_id"), nb::arg("n_svar"), nb::arg("n_cvar"),
+                  nb::arg("n_parm"), nb::arg("signature") = "")
+      .def_prop_ro("model_name", &CustomDfunHandle::model_name)
+      .def_prop_ro("model_id", &CustomDfunHandle::model_id)
+      .def_prop_ro("n_svar", &CustomDfunHandle::n_svar)
+      .def_prop_ro("n_cvar", &CustomDfunHandle::n_cvar)
+      .def_prop_ro("n_parm", &CustomDfunHandle::n_parm)
+      .def_prop_ro("signature", &CustomDfunHandle::signature)
+      .def_prop_ro("fingerprint", &CustomDfunHandle::fingerprint);
+
   nb::class_<SubnetSpec>(m, "SubnetSpec")
       .def(
           "__init__",
@@ -1016,7 +1029,8 @@ void bind_ir_module(nb::module_ &parent) {
              nb::object voi_specs, nb::object stimuli, nb::object node_indices,
              nb::object local_coupling, nb::object surface_map,
              nb::object derived_data, nb::object noise,
-             nb::object state_variable_mask, int min_horizon) {
+             nb::object state_variable_mask, int min_horizon,
+             nb::object custom_kernel) {
             SubnetSpec tmp;
             tmp.name = std::move(name);
             tmp.model_name = std::move(model_name);
@@ -1045,6 +1059,14 @@ void bind_ir_module(nb::module_ &parent) {
             }
             tmp.state_variable_mask = to_u8_vec(state_variable_mask);
             tmp.min_horizon = min_horizon;
+            if (!custom_kernel.is_none()) {
+              CustomDfunHandle h = nb::cast<CustomDfunHandle>(custom_kernel);
+              if (!h.valid()) {
+                throw std::invalid_argument(
+                    "SubnetSpec: invalid CustomDfunHandle");
+              }
+              tmp.custom_kernel = std::move(h.desc);
+            }
             new (self) SubnetSpec(std::move(tmp));
           },
           nb::arg("name") = "", nb::arg("model_name") = "",
@@ -1059,7 +1081,7 @@ void bind_ir_module(nb::module_ &parent) {
           nb::arg("surface_map") = nb::none(),
           nb::arg("derived_data") = nb::none(), nb::arg("noise") = nb::none(),
           nb::arg("state_variable_mask") = nb::none(),
-          nb::arg("min_horizon") = 0)
+          nb::arg("min_horizon") = 0, nb::arg("custom_kernel") = nb::none())
       .def_rw("name", &SubnetSpec::name)
       .def_rw("model_name", &SubnetSpec::model_name)
       .def_rw("model_id", &SubnetSpec::model_id)
@@ -1107,7 +1129,25 @@ void bind_ir_module(nb::module_ &parent) {
           [](SubnetSpec &s, nb::handle v) {
             s.state_variable_mask = to_u8_vec(v);
           })
-      .def_rw("min_horizon", &SubnetSpec::min_horizon);
+      .def_rw("min_horizon", &SubnetSpec::min_horizon)
+      .def_prop_rw(
+          "custom_kernel",
+          [](const SubnetSpec &s) -> std::optional<CustomDfunHandle> {
+            if (!s.custom_kernel) return std::nullopt;
+            return CustomDfunHandle(s.custom_kernel);
+          },
+          [](SubnetSpec &s, nb::handle v) {
+            if (v.is_none()) {
+              s.custom_kernel.reset();
+              return;
+            }
+            CustomDfunHandle h = nb::cast<CustomDfunHandle>(v);
+            if (!h.valid()) {
+              throw std::invalid_argument(
+                  "SubnetSpec.custom_kernel: invalid CustomDfunHandle");
+            }
+            s.custom_kernel = std::move(h.desc);
+          });
 
   nb::class_<ProjectionSpec>(m, "ProjectionSpec")
       .def(
@@ -1232,7 +1272,7 @@ void bind_ir_module(nb::module_ &parent) {
              nb::object hrf_kernel, int interim_istep, bool hrf_first_order,
              double hrf_k1_v0, nb::object roi_mapping, int n_rois,
              nb::object bw_params, double bw_drive_baseline,
-             double bw_drive_scale) {
+             double bw_drive_scale, bool flush_partial_tail) {
             MonitorSpec tmp;
             tmp.kind = kind;
             tmp.scope = scope;
@@ -1248,6 +1288,7 @@ void bind_ir_module(nb::module_ &parent) {
             tmp.post_step = post_step;
             tmp.classic_truncate_period = classic_truncate_period;
             tmp.hybrid_legacy_timestamps = hybrid_legacy_timestamps;
+            tmp.flush_partial_tail = flush_partial_tail;
             tmp.gain = to_float_vec(gain);
             tmp.n_sensors = n_sensors;
             tmp.ref_vec = to_float_vec(ref_vec);
@@ -1283,7 +1324,8 @@ void bind_ir_module(nb::module_ &parent) {
           nb::arg("interim_istep") = 0, nb::arg("hrf_first_order") = false,
           nb::arg("hrf_k1_v0") = 1.0, nb::arg("roi_mapping") = nb::none(),
           nb::arg("n_rois") = 0, nb::arg("bw_params") = nb::none(),
-          nb::arg("bw_drive_baseline") = 0.0, nb::arg("bw_drive_scale") = 1.0)
+          nb::arg("bw_drive_baseline") = 0.0, nb::arg("bw_drive_scale") = 1.0,
+          nb::arg("flush_partial_tail") = false)
       .def_rw("kind", &MonitorSpec::kind)
       .def_rw("scope", &MonitorSpec::scope)
       .def_rw("subnet_idx", &MonitorSpec::subnet_idx)
@@ -1307,6 +1349,7 @@ void bind_ir_module(nb::module_ &parent) {
       .def_rw("classic_truncate_period", &MonitorSpec::classic_truncate_period)
       .def_rw("hybrid_legacy_timestamps",
               &MonitorSpec::hybrid_legacy_timestamps)
+      .def_rw("flush_partial_tail", &MonitorSpec::flush_partial_tail)
       .def_prop_rw(
           "gain", [](const MonitorSpec &ms) { return ms.gain; },
           [](MonitorSpec &ms, nb::handle v) { ms.gain = to_float_vec(v); })
@@ -1374,7 +1417,13 @@ void bind_ir_module(nb::module_ &parent) {
       .def_ro("n_int_svar", &CompiledSubnet::n_int_svar)
       .def_prop_ro("n_voi", [](const CompiledSubnet &sn) {
         return static_cast<int>(sn.voi_specs.size());
-      });
+      })
+      .def_prop_ro(
+          "custom_kernel",
+          [](const CompiledSubnet &sn) -> std::optional<CustomDfunHandle> {
+            if (!sn.custom_kernel) return std::nullopt;
+            return CustomDfunHandle(sn.custom_kernel);
+          });
 
   nb::class_<CompiledNetwork>(m, "CompiledNetwork")
       .def_ro("ir_version", &CompiledNetwork::ir_version)
@@ -1411,6 +1460,7 @@ void bind_ir_module(nb::module_ &parent) {
       .def_ro("mode_reduction", &CompiledMonitor::mode_reduction)
       .def_ro("t0_offset", &CompiledMonitor::t0_offset)
       .def_ro("post_step", &CompiledMonitor::post_step)
+      .def_ro("flush_partial_tail", &CompiledMonitor::flush_partial_tail)
       .def_ro("n_sensors", &CompiledMonitor::n_sensors)
       .def_ro("interim_istep", &CompiledMonitor::interim_istep)
       .def_ro("n_rois", &CompiledMonitor::n_rois)
@@ -1954,7 +2004,8 @@ void bind_ir_module(nb::module_ &parent) {
           },
           nb::arg("n_steps"))
       .def("snapshot", &IrRunner::snapshot)
-      .def("restore", &IrRunner::restore, nb::arg("ckpt"));
+      .def("restore", &IrRunner::restore, nb::arg("ckpt"))
+      .def("restore_neural", &IrRunner::restore_neural, nb::arg("ckpt"));
 
   // -------------------------------------------------------------------------
   // Layer 3b: Native SIMD + Multi-Threaded SweepRunner (Stage M3b-A)

@@ -207,7 +207,7 @@ def test_coupling_sweep_first_local_placement_and_global():
 @pytest.mark.parametrize("explicit", [False, True])
 def test_stochastic_partial_group_seed_padding_and_real_lane_parity(monkeypatch, explicit):
     from tvb.simulator import integrators, noise
-    from tvb.simulator.backend.cpp_hybrid import backend as backend_module
+    from tvb.simulator.backend.cpp_hybrid import ir_adapters
 
     subnet = _subnet()
     subnet.scheme = integrators.EulerStochastic(
@@ -216,25 +216,38 @@ def test_stochastic_partial_group_seed_padding_and_real_lane_parity(monkeypatch,
     values = np.array([0.8, 0.9, 1.0, 1.1, 1.2], dtype=np.float32)
     seeds = np.array([101, 102, 103, 104, 105], dtype=np.uint64) if explicit else None
     captured = []
-    native = backend_module.Sim
+    native_runner = ir_adapters.ir.SweepRunner
 
-    class TracedSim:
-        def __init__(self, width):
-            self.sim = native(width)
+    class TracedSweepRunner:
+        def __init__(self, compiled_net, mon_plan, cfg):
+            captured.append((mon_plan, cfg))
+            self._runner = native_runner(compiled_net, mon_plan, cfg)
         def __getattr__(self, name):
-            return getattr(self.sim, name)
-        def set_subnet_rng(self, index, keys, *args, **kwargs):
-            captured.append(list(keys) if isinstance(keys, list) else keys)
-            return self.sim.set_subnet_rng(index, keys, *args, **kwargs)
+            return getattr(self._runner, name)
 
-    monkeypatch.setattr(backend_module, "Sim", TracedSim)
+    monkeypatch.setattr(ir_adapters.ir, "SweepRunner", TracedSweepRunner)
     backend = CppHybridBackend()
     options = dict(nstep=80, monitor="none", initial_states=[_initial()],
                    noise_seeds=seeds, bw={"local": {"regions": _monitor()}})
     wide = backend.sweep(network, {"regions.tau": values}, width=4, n_workers=1, **options)
-    assert captured[-1] == [captured[-1][0]] * 4
+    assert len(captured) == 1
+    wide_plan, wide_cfg = captured[0]
+    assert wide_cfg.width == 4 and wide_cfg.n_sweep == len(values)
+    assert any(
+        cm.kind == ir_adapters.ir.MonitorKind.BalloonWindkessel
+        for cm in wide_plan.monitors
+    )
+    if explicit:
+        assert list(wide_cfg.row_seeds) == [int(s) for s in seeds]
+        assert wide_cfg.shared_noise is False
+    else:
+        assert list(wide_cfg.row_seeds) == []
+        assert wide_cfg.seed == 123
+        assert wide_cfg.shared_noise is False
     captured.clear()
     scalar = backend.sweep(network, {"regions.tau": values}, width=1, n_workers=2, **options)
+    assert len(captured) == 1
+    assert captured[0][1].width == 1 and captured[0][1].n_sweep == len(values)
     np.testing.assert_array_equal(wide.bw_local["regions"][0], scalar.bw_local["regions"][0])
     np.testing.assert_allclose(wide.bw_local["regions"][1], scalar.bw_local["regions"][1],
                                rtol=1e-6, atol=1e-10)

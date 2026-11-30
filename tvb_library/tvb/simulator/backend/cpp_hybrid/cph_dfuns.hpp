@@ -15,7 +15,6 @@
 #include <vector>
 
 #include "cph_abi.hpp"
-#include "cph_monitors.hpp"
 
 #ifdef CPH_HAVE_GEN_KERNELS_HPP
 #include "models_kernels_gen.hpp"

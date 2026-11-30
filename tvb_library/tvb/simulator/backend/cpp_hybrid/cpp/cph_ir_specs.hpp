@@ -3,15 +3,222 @@
 // Zero Python / nanobind dependencies.
 
 #include <cstdint>
+#include <cstring>
+#include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif !defined(__EMSCRIPTEN__)
+#include <dlfcn.h>
+#endif
 
 #include "../cph_rng.hpp"
 #include "cph_enums.hpp"
 #include "cph_equations.hpp"
 
+namespace cph {
+
+typedef int (*cph_generic_fn_t)(int, float *, const float *, int, int, int,
+                                int, const float *, const float *, int, int);
+
+}  // namespace cph
+
 namespace cph::ir {
+
+struct CustomDfunDescriptor {
+  cph::cph_generic_fn_t fn = nullptr;
+  std::shared_ptr<void> lib_lease;  // dlclose / FreeLibrary deleter; keeps .so/.dll alive!
+  std::string model_name;
+  int model_id = 0;
+  int n_svar = 0;
+  int n_cvar = 0;
+  int n_parm = 0;
+  std::string signature;
+  uint64_t fingerprint = 0u;
+};
+
+struct CustomDfunHandle {
+  std::shared_ptr<const CustomDfunDescriptor> desc;
+
+  CustomDfunHandle() = default;
+  explicit CustomDfunHandle(std::shared_ptr<const CustomDfunDescriptor> d)
+      : desc(std::move(d)) {}
+
+  bool valid() const { return desc != nullptr && desc->fn != nullptr; }
+
+  const std::string &model_name() const {
+    static const std::string kEmpty;
+    return desc ? desc->model_name : kEmpty;
+  }
+  int model_id() const { return desc ? desc->model_id : 0; }
+  int n_svar() const { return desc ? desc->n_svar : 0; }
+  int n_cvar() const { return desc ? desc->n_cvar : 0; }
+  int n_parm() const { return desc ? desc->n_parm : 0; }
+  const std::string &signature() const {
+    static const std::string kEmpty;
+    return desc ? desc->signature : kEmpty;
+  }
+  uint64_t fingerprint() const { return desc ? desc->fingerprint : 0u; }
+
+  static CustomDfunHandle load(const std::string &lib_path,
+                               const std::string &symbol_name,
+                               const std::string &model_name, int model_id,
+                               int n_svar, int n_cvar, int n_parm,
+                               const std::string &signature = "") {
+    if (lib_path.empty()) {
+      throw std::invalid_argument(
+          "CustomDfunHandle::load: lib_path must be non-empty");
+    }
+    if (symbol_name.empty()) {
+      throw std::invalid_argument(
+          "CustomDfunHandle::load: symbol_name must be non-empty");
+    }
+    if (model_id < 100) {
+      throw std::invalid_argument(
+          "CustomDfunHandle::load: model_id must be >= 100");
+    }
+    if (n_svar < 1 || n_svar > 64) {
+      throw std::invalid_argument(
+          "CustomDfunHandle::load: n_svar must be in [1, 64]");
+    }
+    if (n_cvar < 0 || n_cvar > n_svar) {
+      throw std::invalid_argument(
+          "CustomDfunHandle::load: n_cvar must be in [0, n_svar]");
+    }
+    if (n_parm < 0) {
+      throw std::invalid_argument(
+          "CustomDfunHandle::load: n_parm must be >= 0");
+    }
+
+#if defined(__EMSCRIPTEN__)
+    (void)model_name;
+    (void)signature;
+    throw std::runtime_error(
+        "Runtime dynamic dfun loading is unsupported on WASM");
+#else
+    cph::cph_generic_fn_t fn = nullptr;
+    std::shared_ptr<void> lease;
+
+#if defined(_WIN32)
+    HMODULE raw_lib = ::LoadLibraryA(lib_path.c_str());
+    if (raw_lib == nullptr) {
+      throw std::runtime_error(
+          "CustomDfunHandle::load: LoadLibraryA failed for '" + lib_path +
+          "' (error " + std::to_string(::GetLastError()) + ")");
+    }
+    lease = std::shared_ptr<void>(static_cast<void *>(raw_lib),
+                                  [](void *h) noexcept {
+                                    if (h != nullptr) {
+                                      ::FreeLibrary(static_cast<HMODULE>(h));
+                                    }
+                                  });
+    FARPROC sym = ::GetProcAddress(raw_lib, symbol_name.c_str());
+    if (sym == nullptr) {
+      throw std::runtime_error(
+          "CustomDfunHandle::load: GetProcAddress failed for symbol '" +
+          symbol_name + "' in '" + lib_path + "' (error " +
+          std::to_string(::GetLastError()) + ")");
+    }
+    fn = reinterpret_cast<cph::cph_generic_fn_t>(sym);
+#else
+    void *raw_lib = ::dlopen(lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (raw_lib == nullptr) {
+      const char *err = ::dlerror();
+      throw std::runtime_error(
+          "CustomDfunHandle::load: dlopen failed for '" + lib_path + "': " +
+          (err ? std::string(err) : std::string("unknown error")));
+    }
+    lease = std::shared_ptr<void>(raw_lib, [](void *h) noexcept {
+      if (h != nullptr) {
+        ::dlclose(h);
+      }
+    });
+    (void)::dlerror();
+    void *sym = ::dlsym(raw_lib, symbol_name.c_str());
+    if (sym == nullptr) {
+      const char *err = ::dlerror();
+      throw std::runtime_error(
+          "CustomDfunHandle::load: dlsym failed for symbol '" + symbol_name +
+          "' in '" + lib_path + "': " +
+          (err ? std::string(err) : std::string("symbol not found")));
+    }
+    static_assert(sizeof(cph::cph_generic_fn_t) == sizeof(void *),
+                  "function pointer size must match void*");
+    std::memcpy(&fn, &sym, sizeof(fn));
+#endif
+
+    if (fn == nullptr) {
+      throw std::runtime_error(
+          "CustomDfunHandle::load: resolved symbol pointer is null");
+    }
+
+    // Canonical little-endian FNV-1a 64-bit fingerprint over
+    // (model_name, n_svar, n_cvar, n_parm, signature).
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_bytes = [&](const void *data, size_t len) {
+      const auto *p = static_cast<const uint8_t *>(data);
+      for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ULL;
+      }
+    };
+    auto mix_u32 = [&](uint32_t v) {
+      uint8_t b[4] = {
+          static_cast<uint8_t>(v & 0xFFu),
+          static_cast<uint8_t>((v >> 8) & 0xFFu),
+          static_cast<uint8_t>((v >> 16) & 0xFFu),
+          static_cast<uint8_t>((v >> 24) & 0xFFu),
+      };
+      mix_bytes(b, 4u);
+    };
+    auto mix_u64 = [&](uint64_t v) {
+      uint8_t b[8] = {
+          static_cast<uint8_t>(v & 0xFFu),
+          static_cast<uint8_t>((v >> 8) & 0xFFu),
+          static_cast<uint8_t>((v >> 16) & 0xFFu),
+          static_cast<uint8_t>((v >> 24) & 0xFFu),
+          static_cast<uint8_t>((v >> 32) & 0xFFu),
+          static_cast<uint8_t>((v >> 40) & 0xFFu),
+          static_cast<uint8_t>((v >> 48) & 0xFFu),
+          static_cast<uint8_t>((v >> 56) & 0xFFu),
+      };
+      mix_bytes(b, 8u);
+    };
+    auto mix_str = [&](const std::string &s) {
+      mix_u64(static_cast<uint64_t>(s.size()));
+      if (!s.empty()) mix_bytes(s.data(), s.size());
+    };
+    mix_str(model_name);
+    mix_u32(static_cast<uint32_t>(static_cast<int32_t>(n_svar)));
+    mix_u32(static_cast<uint32_t>(static_cast<int32_t>(n_cvar)));
+    mix_u32(static_cast<uint32_t>(static_cast<int32_t>(n_parm)));
+    mix_str(signature);
+
+    auto desc = std::make_shared<CustomDfunDescriptor>();
+    desc->fn = fn;
+    desc->lib_lease = std::move(lease);
+    desc->model_name = model_name;
+    desc->model_id = model_id;
+    desc->n_svar = n_svar;
+    desc->n_cvar = n_cvar;
+    desc->n_parm = n_parm;
+    desc->signature = signature;
+    desc->fingerprint = h;
+    return CustomDfunHandle(std::move(desc));
+#endif
+  }
+};
 
 struct NoiseSpec {
   NoiseKind kind = NoiseKind::None;
@@ -92,6 +299,7 @@ struct SubnetSpec {
   NoiseSpec noise;
   std::vector<uint8_t> state_variable_mask;  // optional length n_svar; 1 = integrated, 0 = non-integrated
   int min_horizon = 0;                       // optional minimum history horizon (0 = auto from max_idelay)
+  std::shared_ptr<const CustomDfunDescriptor> custom_kernel;
 };
 
 struct ProjectionSpec {
@@ -136,6 +344,7 @@ struct MonitorSpec {
   bool post_step = true;            // AfferentCoupling*: true = post-step (classic), false = pre-step total_c (hybrid)
   bool classic_truncate_period = false;  // int(period / dt) truncation for classic Projection/EEG/MEG/iEEG
   bool hybrid_legacy_timestamps = false; // float64(float32(dt)) legacy timestamp quantization
+  bool flush_partial_tail = false;       // flush trailing partial WindowAvgMon window at run/group end
   std::vector<float> gain;          // row-major (n_sensors, n_src_nodes) for Projection/EEG/MEG/iEEG
   int n_sensors = 0;
   std::vector<float> ref_vec;       // EEG reference subtraction vector, length n_sensors

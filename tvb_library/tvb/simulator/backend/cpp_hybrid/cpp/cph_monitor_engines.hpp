@@ -270,6 +270,7 @@ struct WindowAvgMon {
   uint64_t m_step = 0u;
   int accum_count = 0;
   int istep_ = 1;
+  bool flush_partial_tail_ = false;
   SampleMode sample_mode_ = SampleMode::WindowAverage;
   std::vector<double> accum;          // size sample_elems for WindowAverage
   std::vector<float> classic_stock;   // size istep * sample_elems for ClassicZeroInitWindow
@@ -392,6 +393,32 @@ struct WindowAvgMon {
       std::fill(accum.begin(), accum.end(), 0.0);
       accum_count = 0;
     }
+  }
+
+  void finalize(const CompiledMonitor &cm, DrainOutput &out) {
+    if (!flush_partial_tail_ || !cm.flush_partial_tail ||
+        sample_mode_ == SampleMode::ClassicZeroInitWindow || accum_count <= 0) {
+      return;
+    }
+    const size_t sample_elems =
+        static_cast<size_t>(cm.n_voi) * static_cast<size_t>(cm.n_space) *
+        static_cast<size_t>(cm.n_out_modes);
+    emit_buf.resize(sample_elems);
+    const double inv = 1.0 / static_cast<double>(accum_count);
+    for (size_t k = 0; k < sample_elems; ++k) {
+      emit_buf[k] = static_cast<float>(accum[k] * inv);
+    }
+    const double dt_eff =
+        cm.hybrid_legacy_timestamps
+            ? static_cast<double>(static_cast<float>(cm.clock_dt))
+            : cm.clock_dt;
+    const double ts = (static_cast<double>(m_step) -
+                       0.5 * static_cast<double>(accum_count - 1)) *
+                          dt_eff +
+                      cm.t0_offset;
+    mon_detail::append_emission(out, ts, emit_buf.data(), sample_elems);
+    std::fill(accum.begin(), accum.end(), 0.0);
+    accum_count = 0;
   }
 };
 
@@ -1125,6 +1152,7 @@ inline PointMon make_point_mon(const CompiledMonitor &cm) {
 inline WindowAvgMon make_window_avg_mon(const CompiledMonitor &cm) {
   WindowAvgMon eng;
   eng.istep_ = (cm.istep > 0) ? cm.istep : 1;
+  eng.flush_partial_tail_ = cm.flush_partial_tail;
   eng.sample_mode_ = cm.sample_mode;
   const size_t sample_elems =
       static_cast<size_t>(cm.n_voi) * static_cast<size_t>(cm.n_space) *
@@ -1313,6 +1341,14 @@ inline void record_monitor_engine(MonitorEngine &eng, const CompiledMonitor &cm,
         }
       },
       eng);
+}
+
+inline void finalize_monitor_engine(MonitorEngine &eng,
+                                    const CompiledMonitor &cm,
+                                    DrainOutput &out) {
+  if (auto *wm = std::get_if<WindowAvgMon>(&eng)) {
+    wm->finalize(cm, out);
+  }
 }
 
 // ---------------------------------------------------------------------------
